@@ -25,6 +25,12 @@ alias ime-dict="open /Library/Input\ Methods/GoogleJapaneseInput.app/Contents/Re
 # Claude Code: ちらつき防止（alt-screen レンダリング）
 export CLAUDE_CODE_NO_FLICKER=1
 
+# Claude Code: Bash ツールを Nix の bash で動かす
+# why: 既定ではログインシェルの zsh で動き、bash の書き方のコマンドが zsh の解釈で失敗・変質する
+#      （クォートなしの --include=*.ts が no matches found、$REV:src の :s が修飾子扱い等）。
+#      /bin/bash 3.2 は古く、Claude Code が一部のコマンドの実行を拒否するので Nix 版を指す
+[ -x "$HOME/.nix-profile/bin/bash" ] && export CLAUDE_CODE_SHELL="$HOME/.nix-profile/bin/bash"
+
 # history
 HISTSIZE=50000
 HISTFILESIZE=50000

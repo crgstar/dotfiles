@@ -755,6 +755,28 @@ target_skills() {
   link_file "$mp_skills_dir/skills/engineering/grill-with-docs" \
             "$HOME/.claude/skills/grill-with-docs"
 
+  # why: tsuzuri はスキルと閲覧アプリ (app/server.py) が同じリポにあり、
+  #      アプリは同じツリーの skills/tsuzuri/scripts/tsuzuri.py を import する。
+  #      README の `npx skills add` で入れるとスキルだけ別の場所に複製され、
+  #      記録を書く側と読む側の版がずれるので、clone 1 つから両方を使う。
+  local tsuzuri_dir="$HOME/.local/share/tsuzuri"
+  if [ -d "$tsuzuri_dir/.git" ]; then
+    if git -C "$tsuzuri_dir" pull --ff-only --quiet; then
+      echo "updated: $tsuzuri_dir"
+    else
+      echo "警告: $tsuzuri_dir の更新に失敗しました（既存の clone のまま続行）"
+    fi
+  else
+    mkdir -p "$(dirname "$tsuzuri_dir")"
+    git clone --depth 1 https://github.com/MaryCache/tsuzuri.git "$tsuzuri_dir" \
+      || echo "警告: $tsuzuri_dir の clone に失敗しました（tsuzuri は未配線のまま続行）"
+  fi
+  # why: SKILL.md は scripts/ と references/ を自分のフォルダからの相対で読むので、
+  #      ディレクトリごとリンクする。
+  if [ -d "$tsuzuri_dir/skills/tsuzuri" ]; then
+    link_file "$tsuzuri_dir/skills/tsuzuri" "$HOME/.claude/skills/tsuzuri"
+  fi
+
   # work 環境専用スキル (PR 作成ワークフローは work リポジトリの規約前提)
   # beat-copilot は create-pr の SKILL.md を Edit で更新する強依存があるため、
   # create-pr と同じ work gate に置く (home では create-pr が無く参照先を失う)。

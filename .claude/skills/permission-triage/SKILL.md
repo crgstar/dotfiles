@@ -42,16 +42,19 @@ cat > "$TMP/raw.txt" <<'CMD_EOF'
 <問題のコマンドをそのまま貼る>
 CMD_EOF
 jq -Rr 'sub("^[ \t]*│ ?";"")' < "$TMP/raw.txt" > "$TMP/cmd.txt"
-jq -Rs --arg cwd "$PWD" '{tool_name:"Bash",tool_input:{command:(sub("\n$";""))},cwd:$cwd,session_id:"triage"}' \
-  < "$TMP/cmd.txt" > "$TMP/in.json"
 echo "検査対象:"; cat "$TMP/cmd.txt"; echo "----"
-jq -r '(.hooks.PreToolUse[]?, .hooks.PermissionRequest[]?) | select(.matcher=="Bash") | .hooks[]?.command' \
-  .claude/settings.merged.json | sort -u |
-while read -r h; do
-  printf '%-34s ' "$(basename "${h##* }")"
-  eval "$h" < "$TMP/in.json" |
-    jq -rc '.hookSpecificOutput | (.permissionDecision // .decision.behavior // "{}")' 2>/dev/null ||
-    echo "(hook が異常終了。判定不能)"
+for ev in PreToolUse PermissionRequest; do
+  jq -Rs --arg cwd "$PWD" --arg ev "$ev" \
+    '{hook_event_name:$ev,tool_name:"Bash",tool_input:{command:(sub("\n$";""))},cwd:$cwd,session_id:"triage"}' \
+    < "$TMP/cmd.txt" > "$TMP/in-$ev.json"
+  jq -r --arg ev "$ev" '.hooks[$ev][]? | select(.matcher=="Bash") | .hooks[]?.command' \
+    .claude/settings.merged.json | sort -u |
+  while read -r h; do
+    printf '%-18s %-34s ' "$ev" "$(basename "${h##* }")"
+    eval "$h" < "$TMP/in-$ev.json" |
+      jq -rc '.hookSpecificOutput | (.permissionDecision // .decision.behavior // "{}")' 2>/dev/null ||
+      echo "(hook が異常終了。判定不能)"
+  done
 done
 echo "TMP=$TMP"
 ```
@@ -60,6 +63,8 @@ JSON の組み立てに python を使わない。python は許可リストに無
 確認に落ちて手が止まる。
 
 出力した「検査対象」が問題のコマンドと一字一句同じか確かめてから、判定を読む。
+同じ hook でもイベントで判定が変わる (`segment-allow.sh` が `ask` を返すのは PreToolUse だけ) ので、
+各行の先頭に出るイベントごとに読む。
 
 返り値の読み方:
 
@@ -70,7 +75,7 @@ JSON の組み立てに python を使わない。python は許可リストに無
 
 `ask` と `deny` は「止めた」点は同じでも、手が止まるかどうかが違う。目的が「毎回聞かれるのを
 止めたい」なら、この区別が打ち手を決める。理由の全文が要るときは
-`eval "$h" < "$TMP/in.json"` を単独で叩く。
+`eval "$h" < "$TMP/in-<イベント名>.json"` を単独で叩く。
 
 `rm` の切り分けだけは `session_id` に実セッションの値が要る (scratchpad の実パスと照合するため)。
 

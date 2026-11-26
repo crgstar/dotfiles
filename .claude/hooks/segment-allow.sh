@@ -21,9 +21,12 @@
 #   静的 allow ⊇ hook 許容範囲 を build-time に保証する。
 #   `git -C * status *` のような複合パターンは抽出から除外している。
 #
-# Scope: gh api ・ `git -C <path> <ホワイトリスト済みサブコマンド>` ・ git grep の
-# auto-allow を担う。どんなに safe-prefix を満たしていても、この 3 つを 1 つも
+# Scope: gh api ・ `git -C <path> <ホワイトリスト済みサブコマンド>` ・ git grep ・
+# 許可の一覧 (git-write-allow.list) に載ったリポへの git add / commit / push の
+# auto-allow を担う。どんなに safe-prefix を満たしていても、これらを 1 つも
 # 含まないコマンドは passthrough し、静的ルールの ask 判定に委ねる。
+# PreToolUse では、gh api と git の add / commit / push は allow にならなければ語として現れるだけで ask。
+# 送り先の登録を書き換える git の操作 (git remote add / set-url・行き先を決める git config) は常に ask。
 #
 # Usage:
 #   1) フック本体: stdin に Claude Code が渡す JSON を受け取り、
@@ -316,6 +319,13 @@ has_unsafe_metachar() {
           [ "$brace_comma" = 1 ] && return 0
           ;;
         '$'|'`'|'&'|'('|')'|'<'|'>') return 0 ;;
+        '#')
+          # why 語頭の # を落とす: bash は語頭の # から行末までを読み捨てるが、この関数と split_segments は
+          # コメントを知らない。`echo x # '<改行>rm -rf /tmp/zz #'` は、ここではクォート内の改行に見えて
+          # 1 セグメントに収まるが、bash はコメントを改行で閉じて次の行の rm を実行する。
+          if [ "$i" = 0 ]; then return 0; fi
+          case "${s:$((i-1)):1}" in ' '|$'\t') return 0 ;; esac
+          ;;
         ' '|$'\t')
           # クォート外の空白は語の境界。bash のブレース展開は語をまたがない。
           brace_word=0
@@ -643,7 +653,7 @@ is_safe_git_c() {
     *$'\n'*) return 1 ;;
   esac
 
-  local t first=1 saw_c=0 saw_path=0 sub='' subarg=''
+  local t first=1 saw_c=0 saw_path=0 sub='' subarg='' nrest=0
 
   while IFS= read -r t; do
     if [ "$first" = 1 ]; then
@@ -669,6 +679,7 @@ is_safe_git_c() {
       sub="$t"
       continue
     fi
+    nrest=$((nrest+1))
     if [ -z "$subarg" ]; then
       subarg="$t"
     fi
@@ -679,13 +690,23 @@ is_safe_git_c() {
   # 許すサブコマンドは、静的 allow から外した `Bash(git -C * <sub>)` と同じ集合に限る
   # (hook 化で許可範囲を広げない)。
   # why 「読み取り専用」ではない: fetch は ref/object を、branch -D は ref を、
-  # remote add / worktree add|remove はリポジトリの構成そのものを書き換える。
+  # worktree add|remove はリポジトリの構成そのものを書き換える。
   # それでも通すのは、-C なし版 (`Bash(git fetch *)` 等) が静的 allow に載っており、
   # -C の有無で同じ操作の可否が変わる二重基準を作らないため。追加するときの基準は
   # 「読み取り専用か」ではなく「-C なし版が静的 allow にあるか」。
   case "$sub" in
-    status|log|diff|show|branch|fetch|remote|blame|rev-parse|ls-files|check-ignore|worktree)
+    status|log|diff|show|branch|fetch|blame|rev-parse|ls-files|check-ignore|worktree)
       return 0
+      ;;
+    # remote は静的 allow と同じく、一覧 (引数なし)・`-v` だけ・get-url・show に限る。
+    # add / set-url などで送り先の登録を書き換えると、後の push が書き換えた先へ確認なしで送られる
+    # (_is_git_dest_change)。`git remote -v add` も add として動くので、`-v` は後ろに何も無いときだけ。
+    remote)
+      case "$subarg" in
+        ''|get-url|show) return 0 ;;
+        -v) [ "$nrest" = 1 ] && return 0 ;;
+      esac
+      return 1
       ;;
     # 引数なしの `git stash` は変更の退避 (書き込み) なので list に限定する。
     stash)
@@ -790,10 +811,447 @@ is_safe_git_grep() {
   [ "$saw_grep" = 1 ]
 }
 
+# ---- git の add / commit / push -------------------------------------------------
+# 許可の一覧に載ったリポへの add / commit / push だけを通す。静的 ask (`Bash(git push *)` 等)
+# は置かない — 静的 ask は PreToolUse の allow より強く、PermissionRequest の allow は cmux の
+# feed hook が同居すると確認ダイアログに負ける (gh api と同じ理由。hook-permission.md)。
+# 通せないものは pretool_decision が ask に倒す。
+#
+# 許可の一覧: 1 行に「リポの識別子 (host/owner/name)」と「通す操作 (add / commit / push)」。
+# 識別子は、その操作の行き先になるリモートの push URL を _gw_identity で直したもの。
+GIT_WRITE_ALLOW_FILE="${GIT_WRITE_ALLOW_FILE:-$HOME/.claude/hooks/git-write-allow.list}"
+# 公開リポ (dotfiles) に名前を出せない非公開リポを載せる、2 つ目の許可の一覧。書式は GIT_WRITE_ALLOW_FILE と同じで、無ければ読まない。
+GIT_WRITE_ALLOW_PRIVATE_FILE="${GIT_WRITE_ALLOW_PRIVATE_FILE:-$HOME/.claude/hooks/git-write-allow.private.list}"
+# hook 入力の cwd (main が入れる)。空なら -C の無い git の書き込みは通さない。
+GW_CWD="${GW_CWD:-}"
+# evaluate_command が、後ろの書き込みの行き先を変えうるセグメント (_gw_changes_env) を見たら立てる。
+# why: `cd` や `git branch` は静的 allow (safe-prefix) にあるので、`cd /別のリポ && git push` や
+# `git branch -u x/main && git push` は全セグメントが safe になりうる。hook が調べられるのは
+# 実行前の cwd と設定なので、その後の書き込みの行き先を確定できない。
+GW_ENV_CHANGED=0
+
+# git の add / commit / push が語の並びとして現れるか (_normalize_for_mention を通した文字列で見る)。
+# 1 つ目の枝: `git` の後にオプション (と値) が並んでから add / commit / push が来る形。
+#   `git log --grep push` は log が先に来るので当たらない。
+# 2 つ目の枝: `git -C` の後、同じ行・同じセグメントのどこかに add / commit / push が語として来る形。
+#   正規化でクォートが消えるので、`git -C "/a b" push` はパスが 2 語に割れて 1 つ目の枝に当たらない。
+# git を [Gg?*][Ii?*][Tt?*] で拾うのは gh と同じ理由 (APFS は大小文字を区別しない・glob で書ける)。
+# `jj git push` も `git push` を含むので当たる。
+_GW_WORD_RE='[Gg?*][Ii?*][Tt?*]'
+# 同じコマンドの中の語の並び (; & | と改行を越えない)。タブは bash では語の区切りなので含める。
+# [:cntrl:] で改行を除く書き方ではタブも除かれる
+_GW_GAP_RE="[^;&|"$'\n'"]"
+# `git` から、サブコマンドの直前までの部分 (上の 2 つの枝)。下の _GIT_DEST_* も同じものを使う
+_GW_BEFORE_SUB_RE="(^|[^A-Za-z0-9_.-])${_GW_WORD_RE}(([[:space:]]+-[^[:space:]]*([[:space:]]+[^-[:space:]][^[:space:]]*)?)*[[:space:]]+|[[:space:]]+-C[[:space:]]${_GW_GAP_RE}*[[:space:]])"
+_GIT_WRITE_MENTION_RE="${_GW_BEFORE_SUB_RE}(add|commit|push)([^A-Za-z0-9_-]|\$)"
+# サブコマンドの位置の語に * ? [ がある形 (`git p?sh`・`git -C a* log`) は、展開後に add / commit / push に
+# なりうるので、書き込みの語が現れたものとして扱う。
+# _GW_BEFORE_SUB_RE と違い、次の語を値として飛ばすのは値を取るオプション (-C・-c など) の後ろだけにする。
+# どのオプションの後ろも飛ばすと、`git --no-pager diff -- *.ts` の *.ts をサブコマンドの位置と読む。
+# 語を ASCII の英数字と _ . - * ? [ ] に限るのは、heredoc の本文の「git は?」を拾わないため。
+# 日本語を含む語は展開しても push などにならない
+_GIT_GLOB_SUB_RE="(^|[^A-Za-z0-9_.-])${_GW_WORD_RE}([[:space:]]+(-[Cc]|--git-dir|--work-tree|--namespace|--config-env|--super-prefix)[[:space:]]+[^[:space:]]+|[[:space:]]+-[^[:space:]]*)*[[:space:]]+[]A-Za-z0-9_.*?[-]*[][*?][]A-Za-z0-9_.*?[-]*([[:space:];&|]|\$)"
+
+# 純粋判定: 文字列に git の add / commit / push が語として現れるか。
+_mentions_git_write() {
+  [[ "$(_normalize_for_mention "$1")" =~ $_GIT_WRITE_MENTION_RE ]]
+}
+
+# 送り先の登録 (リモートとその URL) を書き換える git の操作。
+# why 確認に回す: push は登録済みのリモートの URL で判定するので、先に登録を書き換えられると、
+#   後の push が書き換えた先へ確認なしで送られる (`git remote add x <一覧のリポ>` の後、別の呼び出しで
+#   `git push x`)。1 つのコマンドの中なら GW_ENV_CHANGED で止まるが、呼び出しをまたぐと見えない。
+#   登録済みのリモートだけを信じる代わりに、登録の書き換えそのものを確認させる。
+# - git remote の add / set-url / rename / remove / rm。`git remote -v add` も add として動く (実測) ので、
+#   remote とサブコマンドの間のオプションを読み飛ばす
+# - git config のうち、行き先を決めるキー (remote.* / url.* の insteadOf・pushInsteadOf / branch.* の
+#   remote・pushRemote / include.*・includeIf.* で読み込む別ファイル) か、セクション丸ごとの変更・エディタ。
+#   キーの大小文字は git が区別しないので両方拾う。読み取り (`git config --get remote.origin.url`) も
+#   確認に倒れる (行き先は `git remote -v` / `get-url` で確認なしに読める)
+_GIT_DEST_REMOTE_RE="${_GW_BEFORE_SUB_RE}remote([[:space:]]+-[^[:space:]]*)*[[:space:]]+(add|set-url|rename|remove|rm)([^A-Za-z0-9_-]|\$)"
+_GIT_DEST_CONFIG_KEY_RE='([Rr][Ee][Mm][Oo][Tt][Ee]|[Uu][Rr][Ll]|[Bb][Rr][Aa][Nn][Cc][Hh]|[Ii][Nn][Cc][Ll][Uu][Dd][Ee]([Ii][Ff])?)\.'
+_GIT_DEST_CONFIG_ACT_RE='(-e|--edit|edit|--rename-section|--remove-section|rename-section|remove-section)([[:space:]]|$)'
+# config の直後は空白に限る。限らないと `git -C <パス> diff config/branch.yml` のパスを config サブコマンドと読む
+_GIT_DEST_CONFIG_RE="${_GW_BEFORE_SUB_RE}config([[:space:]](${_GW_GAP_RE}*[^A-Za-z0-9_.-])?${_GIT_DEST_CONFIG_KEY_RE}|([[:space:]]${_GW_GAP_RE}*)?[[:space:]]${_GIT_DEST_CONFIG_ACT_RE})"
+
+# 純粋判定: 文字列 $1 に、送り先の登録を書き換える git の操作が語として現れるか。正規化はしない
+# (pretool_decision は正規化済みの文字列を、is_safe_segment は生のセグメントを渡す)。
+_is_git_dest_change() {
+  [[ "$1" =~ $_GIT_DEST_REMOTE_RE || "$1" =~ $_GIT_DEST_CONFIG_RE ]]
+}
+
+# 純粋判定: セグメントが、後ろの git の書き込みの行き先を変えうるか (GW_ENV_CHANGED を立てる対象)。
+# - 作業ディレクトリか環境を変えるもの (cd・export・変数の代入など)
+# - 読み取りと add / commit / push 以外の git コマンド。行き先は実行前の設定で調べるので、
+#   `git branch -u x/main` / `git checkout <別のブランチ>` の後の push を、調べた行き先と違う所へ送りうる。
+#   `git -C <パス> branch ...` も同じ (is_safe_git_c が branch を通す)。サブコマンドを読めない
+#   git のセグメント (`git -c ...` など) も変えうる側に数える。登録そのものの書き換え (`git remote add` 等) は
+#   _is_git_dest_change がセグメント単体で落とす
+# push を含めるのは、`git push -u <リモート>` が変える追跡先は、そのセグメント自身が一覧で確かめた行き先だから。
+_GW_ENV_CHANGE_RE='^(cd|pushd|popd|export|unset|source|\.|set|declare|typeset|readonly|local|alias|eval|exec|builtin)([[:space:]]|$)|^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?='
+_GW_GIT_SUB_RE='^git([[:space:]]+-C[[:space:]]+[^[:space:]]+)?[[:space:]]+([A-Za-z][A-Za-z-]*)([[:space:]]|$)'
+_gw_changes_env() {
+  local seg="$1"
+  [[ "$seg" =~ $_GW_ENV_CHANGE_RE ]] && return 0
+  case "$seg" in git|git[[:space:]]*) ;; *) return 1 ;; esac
+  if [[ "$seg" =~ $_GW_GIT_SUB_RE ]]; then
+    case "${BASH_REMATCH[2]}" in
+      status|log|diff|show|rev-parse|ls-files|blame|check-ignore|grep|add|commit|push) return 1 ;;
+    esac
+  fi
+  return 0
+}
+
+# 純粋変換: リモートの URL をリポの識別子 (host/owner/name、小文字) にする。直せなければ何も出さない。
+# scp 形式 (git@host:owner/name.git)・ssh:// / https:// (userinfo・ポート付きを含む) を受ける。
+# ローカルパスと file:// は識別子にしない (一覧に載せようがないので通さない)。
+_GW_URL_CHARS='abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._~:/@-'
+_gw_identity() {
+  local u="$1" host path
+  # why 使える文字を 1 字ずつ数え上げ、それ以外を含む URL は識別子にしない。https の ?・ssh:// と git:// の
+  #   %xx・[ ] で囲んだホストは、下の切り出しと git の読み方がずれ、一覧のリポに見えても git は別のホストへ
+  #   繋ぐ。どれも実測で、例は self-test の assert_identity にある。除く文字を並べる書き方では漏れが残り、
+  #   範囲 (a-z) は当たる文字が locale で広がる。
+  #   @ は 1 つまでにして userinfo とホストの境を 1 通りにする。`::` は補助プログラムに渡す形 (<方式>::<アドレス>)
+  #   で、行き先を補助プログラムが決める。
+  case "$u" in *[!"$_GW_URL_CHARS"]*|*@*@*|*::*) return 0 ;; esac
+  case "$u" in
+    # ssh / git / http / https 以外の方式は識別子にしない。git は知らない方式を git-remote-<方式> という
+    # 補助プログラムに渡し、行き先はその補助プログラムが決める。file:// もここで落ちる
+    ssh://*|git://*|http://*|https://*) ;;
+    *://*) return 0 ;;
+  esac
+  case "$u" in
+    *://*)
+      u="${u#*://}"
+      host="${u%%/*}"
+      [ "$host" != "$u" ] || return 0
+      path="${u#*/}"
+      host="${host##*@}"
+      host="${host%%:*}"
+      ;;
+    *:*)
+      host="${u%%:*}"
+      path="${u#*:}"
+      case "$host" in */*) return 0 ;; esac
+      host="${host##*@}"
+      ;;
+    *) return 0 ;;
+  esac
+  path="${path#/}"; path="${path%/}"; path="${path%.git}"
+  [ -n "$host" ] && [ -n "$path" ] || return 0
+  case "$path" in *..*|*[[:space:]]*) return 0 ;; esac
+  printf '%s/%s' "$host" "$path" | LC_ALL=C tr '[:upper:]' '[:lower:]'
+}
+
+# 許可の一覧 (公開の分と非公開の分) を GW_ALLOW_LIST に読む (小文字にそろえる)。
+# self-test が先に入れていればそれを使う。
+_gw_load_allow_list() {
+  [ -z "${GW_ALLOW_LIST+x}" ] || return 0
+  GW_ALLOW_LIST=''
+  local f text
+  for f in "$GIT_WRITE_ALLOW_FILE" "$GIT_WRITE_ALLOW_PRIVATE_FILE"; do
+    [ -r "$f" ] || continue
+    text="$(LC_ALL=C tr '[:upper:]' '[:lower:]' < "$f")" || continue
+    # why 改行を足す: $(...) は末尾の改行を落とすので、足さないと 2 つ目のファイルの先頭の行が
+    # 1 つ目の最後の行の操作の続きとして読まれる
+    GW_ALLOW_LIST+="${text}"$'\n'
+  done
+}
+
+# 純粋判定: 識別子 $1 のリポに操作 $2 を通してよいか。$3 は許可の一覧の中身 (小文字)。
+_gw_permitted() {
+  local id="$1" op="$2" list="$3" line rid ops
+  [ -n "$id" ] || return 1
+  while IFS= read -r line; do
+    line="${line%%#*}"
+    rid=''; ops=''
+    read -r rid ops <<< "$line" || true
+    # read は、ops に入る行の残りの部分のタブをそのまま残す。下の case は空白区切りで照合するので、空白に直す
+    ops="${ops//$'\t'/ }"
+    [ "$rid" = "$id" ] || continue
+    case " $ops " in *" $op "*) return 0 ;; esac
+  done <<< "$list"
+  return 1
+}
+
+# 純粋判定: セグメントが `git [-C <パス>] <add|commit|push> ...` の形か。
+# 形なら GW_OP / GW_DIR_ARG / GW_ARGS を埋めて 0、形が違えば 1。
+# `git -c ... push` / `GIT_DIR=x git push` / `command git push` は形が違う扱いにする
+# (呼び出し側で「書き込みの語が決まった形以外で現れる」として通さない)。
+#
+# why 改行は commit だけ認める: 複数行のコミットメッセージ (`-m '1 行目<改行><改行>本文'`) を通すため。
+#   tokenize_quoted は改行を含むトークンを複数行に分けて出すので、分かれた断片がサブコマンドの
+#   位置に来ると読み違える (is_safe_git_c と同じ罠)。そこで改行があるときは、`commit` までの
+#   先頭部分がクォートを含まない素の語の並びであることを生の文字列で確かめる。断片が現れるのは
+#   commit の後ろだけになり、_gw_args_ok は断片をオプションと見誤っても確認に倒れる側にしか動かない。
+_GW_MULTILINE_HEAD_RE="^git([[:space:]]+-C[[:space:]]+[^[:space:]'\"\\\`]+)?[[:space:]]+commit([[:space:]]|\$)"
+#
+# GW_SUB には、`git [-C <パス>] <サブコマンド>` の形が素直に読めたときのサブコマンドを入れる (書き込みでなくても)。
+# `git -C <パス> worktree add ...` の add は worktree の引数で、git add ではない。呼び出し側は GW_SUB が
+# 書き込み以外なら「書き込みの語が決まった形以外で現れる」として落とさず、is_safe_git_c 等の判定に任せる。
+_gw_parse() {
+  local seg="$1" t i=1
+  local -a toks=()
+  GW_OP=''; GW_DIR_ARG=''; GW_ARGS=(); GW_SUB=''
+  case "$seg" in
+    *$'\n'*) [[ "$seg" =~ $_GW_MULTILINE_HEAD_RE ]] || return 1 ;;
+  esac
+  while IFS= read -r t; do
+    # has_unsafe_metachar が読み飛ばす出力の破棄・fd の複製は引数ではないので外す
+    # (残すと `git push 2>&1` の 2>&1 が行き先に見える)
+    case "$t" in '2>/dev/null'|'1>/dev/null'|'&>/dev/null'|'>/dev/null'|'2>&1') continue ;; esac
+    toks+=("$t")
+  done < <(tokenize_quoted "$seg")
+  [ "${#toks[@]}" -ge 2 ] && [ "${toks[0]}" = 'git' ] || return 1
+  if [ "${toks[1]}" = '-C' ]; then
+    [ "${#toks[@]}" -ge 4 ] || return 1
+    GW_DIR_ARG="${toks[2]}"
+    i=3
+  fi
+  case "${toks[$i]}" in
+    [A-Za-z]*) GW_SUB="${toks[$i]}" ;;
+  esac
+  case "${toks[$i]}" in
+    add|commit|push) GW_OP="${toks[$i]}" ;;
+    *) return 1 ;;
+  esac
+  GW_ARGS=("${toks[@]:$((i+1))}")
+  return 0
+}
+
+# 純粋判定: セグメント $1 に、トークン化 (tokenize_quoted) と bash の読み方がずれる形があるか。
+# 0: ずれる形がある (理由は _why) / 1: 無い。$2 は glob の見方、$3 が 1 なら空の引数も見る。
+#   $2 = 0: glob を見ない / 1: クォート外の * ? [ をすべて落とす /
+#        2: 語の先頭にある * ? [ と、- で始まる語の中の * ? [ だけ落とす
+# - 空の引数 ('' や "" だけの語): tokenize_quoted は捨てるが、bash は空の引数として渡す。`git -C '' add log -f`
+#   はトークンでは「-C add の log」と読めるが、git は -C '' を今のディレクトリとして add -f を実行する
+# - クォート外の * ? [: bash がファイル名に展開する。`git push origin ?-force` は --force という名前の
+#   ファイルがあれば --force に、`[+]main` は +main になり、フラグと refspec の検査を素通りする。
+#   展開で語が増えると後ろの引数がずれる (`git -C a* log -f` は a と add というファイルがあれば add -f になる)。
+#   2 は、語が増えても引数の意味が変わらないコマンドにだけ使う。先頭が普通の文字の語は展開しても
+#   同じ先頭の語にしかならず、フラグに化けない
+_seg_misreadable() {
+  local s="$1" glob="$2" empty="$3"
+  # why 宣言を分ける: 同じ local の中の ${#s} は s の代入より先に展開され、set -u で hook ごと落ちる
+  # first: 今の語の、クォートを外した後の先頭の文字
+  local i=0 len=${#s} ch in_single=0 in_double=0 quoted=0 chars=0 first=''
+  while [ "$i" -lt "$len" ]; do
+    ch="${s:$i:1}"
+    if [ "$in_single" = 1 ]; then
+      if [ "$ch" = "'" ]; then in_single=0; else chars=1; first="${first:-$ch}"; fi
+    elif [ "$in_double" = 1 ]; then
+      case "$ch" in
+        '\') chars=1; first="${first:-$ch}"; i=$((i+1)) ;;
+        '"') in_double=0 ;;
+        *) chars=1; first="${first:-$ch}" ;;
+      esac
+    else
+      case "$ch" in
+        "'") in_single=1; quoted=1 ;;
+        '"') in_double=1; quoted=1 ;;
+        '\') chars=1; first="${first:-${s:$((i+1)):1}}"; i=$((i+1)) ;;
+        [[:space:]])
+          if [ "$empty" = 1 ] && [ "$quoted" = 1 ] && [ "$chars" = 0 ]; then
+            _why '空の引数 ('"''"' や "" だけの語) があり、引数の並びを読み違える'
+            return 0
+          fi
+          quoted=0; chars=0; first=''
+          ;;
+        '*'|'?'|'[')
+          if [ "$glob" = 1 ]; then
+            _why 'クォートの外に * ? [ があり、bash がファイル名に展開した後の引数 (フラグ・refspec) を判定できない'
+            return 0
+          fi
+          if [ "$glob" = 2 ] && { [ -z "$first" ] || [ "$first" = '-' ]; }; then
+            _why 'クォートの外の * ? [ が語の先頭か - で始まる語の中にあり、bash がファイル名に展開するとフラグに化けうる'
+            return 0
+          fi
+          chars=1; first="${first:-$ch}"
+          ;;
+        *) chars=1; first="${first:-$ch}" ;;
+      esac
+    fi
+    i=$((i+1))
+  done
+  if [ "$empty" = 1 ] && [ "$quoted" = 1 ] && [ "$chars" = 0 ]; then
+    _why '空の引数 ('"''"' や "" だけの語) があり、引数の並びを読み違える'
+    return 0
+  fi
+  return 1
+}
+
+# 純粋判定: 短縮オプションの連なり $1 (先頭の - を除いた文字列) に、値を取る文字 ($3 の各文字) より前に
+# 文字 $2 のどれかが現れるか。`-nm x` は n を含むが、`-mn` の n は -m の値。
+_gw_short_has() {
+  local rest="$1" bad="$2" stop="$3" ch
+  while [ -n "$rest" ]; do
+    ch="${rest%"${rest#?}"}"
+    rest="${rest#?}"
+    case "$ch" in [A-Za-z]) ;; *) return 1 ;; esac
+    case "$bad" in *"$ch"*) return 0 ;; esac
+    case "$stop" in *"$ch"*) return 1 ;; esac
+  done
+  return 1
+}
+
+# 純粋判定: 短縮オプションの連なり $1 (先頭の - を除いた文字列) の全文字が $2 に含まれるか。
+_gw_short_only() {
+  local rest="$1" ok="$2" ch
+  [ -n "$rest" ] || return 1
+  while [ -n "$rest" ]; do
+    ch="${rest%"${rest#?}"}"
+    rest="${rest#?}"
+    case "$ok" in *"$ch"*) ;; *) return 1 ;; esac
+  done
+  return 0
+}
+
+# 純粋判定: 操作 $1 の引数 ($2 以降) が確認なしで通せる形か。push なら GW_PUSH_REPO に行き先
+# (最初の位置引数。省略なら空) を入れる。通せなければ理由を _why に残して 1。
+#
+# add / push は受理するフラグを列挙する (知らないフラグは確認へ)。git は一意に決まる省略形を
+# 受け付けるので (`--forc` が --force になる)、危険なフラグを列挙して落とす方式は漏れる。
+# commit だけは落とすフラグを列挙する: 位置引数がパスだけの add / push と違い、commit は
+# メッセージの断片 (改行で割れたもの) がトークンに混じるので、列挙して受理する方式だと箇条書きの
+# `- 項目` まで未知のフラグになる。commit で困るのは hook を飛ばす --no-verify / -n だけで、
+# 行き先を変えるものも、強制するものも無い。
+_gw_args_ok() {
+  local op="$1" t after_dd=0
+  shift
+  local -a pos=()
+  GW_PUSH_REPO=''
+  case "$op" in
+    add)
+      for t in "$@"; do
+        [ "$after_dd" = 0 ] || continue
+        case "$t" in
+          --) after_dd=1 ;;
+          -A|--all|-u|--update|-N|--intent-to-add|-v|--verbose|-n|--dry-run|--no-all|--ignore-removal) ;;
+          # why ${t}: bash 3.2 は `$t。` の全角文字のバイトまで変数名に読み、unbound variable で hook ごと落ちる
+          --*) _why "git add の確認なしで通すフラグに無い (${t}。-f は .gitignore 済みのファイルも加える)"; return 1 ;;
+          -?*)
+            _gw_short_only "${t#-}" 'AuNvn' || { _why "git add の確認なしで通すフラグに無い ($t)"; return 1; }
+            ;;
+        esac
+      done
+      ;;
+    commit)
+      for t in "$@"; do
+        case "$t" in
+          --no-veri*) _why 'git commit --no-verify はコミット前の hook を飛ばす'; return 1 ;;
+          -[A-Za-z]*)
+            if _gw_short_has "${t#-}" 'n' 'mFcCtSu'; then
+              _why "git commit -n (--no-verify) はコミット前の hook を飛ばす ($t)"; return 1
+            fi
+            ;;
+        esac
+      done
+      ;;
+    push)
+      for t in "$@"; do
+        case "$t" in
+          -u|--set-upstream|--tags|--follow-tags|-v|--verbose|-q|--quiet|--progress|--no-progress|-n|--dry-run|--porcelain|--atomic) ;;
+          --*) _why "git push の確認なしで通すフラグに無い (${t}。強制・削除・行き先の変更を含む)"; return 1 ;;
+          -) _why 'git push の引数に - だけのトークンがある'; return 1 ;;
+          -?*)
+            _gw_short_only "${t#-}" 'uvqn' || { _why "git push の確認なしで通すフラグに無い ($t)"; return 1; }
+            ;;
+          *) pos+=("$t") ;;
+        esac
+      done
+      if [ "${#pos[@]}" -gt 0 ]; then
+        GW_PUSH_REPO="${pos[0]}"
+        for t in "${pos[@]:1}"; do
+          case "$t" in
+            +*) _why "git push の強制 (+ 付きの refspec: $t)"; return 1 ;;
+            :*) _why "git push のリモートのブランチの削除 (: で始まる refspec: $t)"; return 1 ;;
+          esac
+        done
+      fi
+      ;;
+    *) return 1 ;;
+  esac
+  return 0
+}
+
+# 照会 (git の設定を読む): ディレクトリ $1 のリポで操作 $2 の行き先になる push URL を 1 行ずつ出す。
+# $3 は push の位置引数の行き先 (省略なら空)。登録済みのリモート名でなければ (URL・パス・未登録の名前) 3、
+# ほかの理由で決まらなければ 1。
+# why URL を受けない: 行き先の URL だけでは、送る中身がどのリポのものかを確かめられない。会社のリポの中で
+#   `git push <一覧のリポの URL> HEAD` とすると、会社のコミットが一覧のリポへ確認なしで送られる。
+#   登録済みのリモートに限れば、行き先はそのリポの設定に従い、登録の書き換えは _is_git_dest_change が確認させる。
+# 省略時のリモートは git push と同じ順 (branch.<名前>.pushRemote → remote.pushDefault →
+# branch.<名前>.remote → origin) で決める。add / commit も同じリモートでリポを見分ける
+# (「このリポの push 先が一覧に載っているか」)。URL は remote get-url --push で取るので、
+# pushurl と insteadOf / pushInsteadOf を反映した実際の行き先になる。
+# 読むのは設定だけで、index には触れない (core.fsmonitor 等は起動しない)。
+_gw_resolve_urls() {
+  local dir="$1" op="$2" repo="$3" branch='' remote=''
+  git -C "$dir" rev-parse --git-dir >/dev/null 2>&1 || return 1
+  if [ "$op" = 'push' ] && [ -n "$repo" ]; then
+    git -C "$dir" config --get "remote.${repo}.url" >/dev/null 2>&1 || return 3
+    remote="$repo"
+  else
+    branch="$(git -C "$dir" symbolic-ref --short -q HEAD 2>/dev/null)" || branch=''
+    if [ -n "$branch" ]; then
+      remote="$(git -C "$dir" config --get "branch.${branch}.pushRemote" 2>/dev/null)" || remote=''
+    fi
+    [ -n "$remote" ] || remote="$(git -C "$dir" config --get remote.pushDefault 2>/dev/null)" || remote=''
+    if [ -z "$remote" ] && [ -n "$branch" ]; then
+      remote="$(git -C "$dir" config --get "branch.${branch}.remote" 2>/dev/null)" || remote=''
+    fi
+    [ -n "$remote" ] || remote='origin'
+  fi
+  git -C "$dir" remote get-url --push --all "$remote" 2>/dev/null
+}
+
+# _gw_parse で形と分かったセグメントを、確認なしで通せるか判定する。0: 通す / 1: 通さない (理由は _why)。
+is_allowed_git_write() {
+  local dir urls u n=0 rc=0
+  if [ "$GW_ENV_CHANGED" = 1 ]; then
+    _why '前のセグメントで cd・変数の代入・git remote / branch / checkout など行き先を変えうる操作をしていて、どのリポへの書き込みかを確定できない'
+    return 1
+  fi
+  _gw_args_ok "$GW_OP" ${GW_ARGS[@]+"${GW_ARGS[@]}"} || return 1
+  if [ -n "$GW_DIR_ARG" ]; then
+    case "$GW_DIR_ARG" in
+      /*) dir="$GW_DIR_ARG" ;;
+      *) _why 'git -C のパスが絶対パスでない'; return 1 ;;
+    esac
+  else
+    if [ -z "$GW_CWD" ]; then
+      _why 'hook の入力に cwd が無く、どのリポへの書き込みかを確定できない'
+      return 1
+    fi
+    dir="$GW_CWD"
+  fi
+  urls="$(_gw_resolve_urls "$dir" "$GW_OP" "$GW_PUSH_REPO")" || rc=$?
+  if [ "$rc" = 3 ]; then
+    _why "git push の行き先が登録済みのリモート名でない (${GW_PUSH_REPO})。URL やパスを直接書くと、今いるリポと関係の無い所へも送れる"
+    return 1
+  fi
+  if [ "$rc" != 0 ] || [ -z "$urls" ]; then
+    _why "git の ${GW_OP} の行き先のリモートを確定できない ($dir)"
+    return 1
+  fi
+  _gw_load_allow_list
+  while IFS= read -r u; do
+    [ -n "$u" ] || continue
+    n=$((n+1))
+    if ! _gw_permitted "$(_gw_identity "$u")" "$GW_OP" "$GW_ALLOW_LIST"; then
+      _why "git の ${GW_OP} を確認なしで通す一覧に無いリポ ($u)"
+      return 1
+    fi
+  done <<< "$urls"
+  [ "$n" -gt 0 ]
+}
+
 # 単一セグメント（trim 済み前提）が safe-prefix に該当するか判定する。
 # 0: safe / 1: not safe
 is_safe_segment() {
-  local seg="$1"
+  local seg="$1" gw_mention="${2:-0}"
+  SEG_GIT_WRITE=0
   [ -z "$seg" ] && return 1
 
   # gh api の出力を一時ファイルへ保存する `> /tmp/...` / `>> /tmp/...` は
@@ -828,6 +1286,59 @@ is_safe_segment() {
   # 理由文は該当したときだけ取り直す (毎回 $(...) で受けるとサブシェルが 1 つ増えるため)。
   if has_dangerous_shape "$seg" >/dev/null; then
     _why "$(has_dangerous_shape "$seg")"
+    return 1
+  fi
+
+  # 送り先の登録を書き換える git の操作は、safe-prefix に当たっても通さない (_is_git_dest_change)。
+  # PreToolUse は pretool_decision が先に ask にするので、ここが効くのは PermissionRequest 側と、
+  # 静的 allow に `Bash(git remote *)` のような広い形が戻ったとき。
+  if _is_git_dest_change "$seg"; then
+    _why 'git の送り先の登録 (リモートの追加・URL の変更・行き先を決める git config) を書き換える'
+    return 1
+  fi
+
+  # git の add / commit / push は、許可の一覧に載ったリポへの決まった形だけ safe。
+  # `git -C <パス> push` も is_safe_git_c より先にここで見る。
+  # why git で始まるセグメントだけ: _gw_parse はトークン化でプロセスを 1 つ起動するので、全セグメントに掛けると
+  #   長い複合コマンドで遅い。`"git" push` のようにクォートで書いた形はここを通らず、下の語の判定で落ちる。
+  #
+  # glob は、hook が自分で引数を読んで通す形でだけ見る。gh api・sed・git grep の glob の見方を 2 (フラグに
+  # 化けうる glob だけ) にするのは、展開で語が増えても gh api は引数が 1 つでないと実行前に止まり、sed と
+  # git grep は読むファイルが増えるだけだから。空の引数は git で始まるセグメントだけで見る。gh api と sed は
+  # 空の引数で並びがずれても、hook が値やスクリプトと読んだ語がファイル名や引数として渡るだけで、フラグにはならない。
+  # why safe-prefix の形 (静的 allow の写し) は glob を見ない: 静的 allow も展開前の文字列で照合するので、
+  #   hook が見ても通る範囲は静的 allow と変わらない。`git log -- src/*.ts` のような読み取りを確認に回さない
+  local glob=0
+  case "$seg" in
+    'git -C '*) glob=1 ;;
+    'gh api '*|'sed '*|'git grep'|'git grep '*) glob=2 ;;
+  esac
+  GW_SUB=''
+  local gw_form=1
+  case "$seg" in
+    git[[:space:]]*)
+      if [[ "$seg" =~ $_GIT_GLOB_SUB_RE ]]; then
+        _why 'git のサブコマンドの位置に * ? [ があり、bash が展開した後に何のサブコマンドになるかを判定できない'
+        return 1
+      fi
+      if _gw_parse "$seg"; then gw_form=0; glob=1; fi
+      if _seg_misreadable "$seg" "$glob" 1; then return 1; fi
+      ;;
+    *)
+      if [ "$glob" != 0 ] && _seg_misreadable "$seg" "$glob" 0; then return 1; fi
+      ;;
+  esac
+  if [ "$gw_form" = 0 ]; then
+    is_allowed_git_write || return 1
+    SEG_GIT_WRITE=1
+    return 0
+  fi
+  # 書き込みの語が決まった形以外 (`git -c ... push`・`bash -c 'git push'`・`echo git push` など) で
+  # 現れるセグメントは、safe-prefix に当たっても通さない。実行されるかを判定しないので確認に倒す。
+  # コマンド全体に語が現れるとき (gw_mention=1) だけ見る (正規化は外部コマンドを起動するため)。
+  # `git [-C <パス>] <書き込み以外のサブコマンド>` と読めたもの (GW_SUB) は、後ろの判定 (is_safe_git_c 等) に任せる。
+  if [ "$gw_mention" = 1 ] && [ -z "$GW_SUB" ] && _seg_mentions_git_write "$seg"; then
+    _why 'git の add / commit / push が、決まった形 (git [-C <絶対パス>] <add|commit|push> ...) 以外で現れる'
     return 1
   fi
 
@@ -890,14 +1401,21 @@ is_safe_segment() {
 #     落ちていればそれを、無ければ最初に落ちたセグメントを指す。
 #     全セグメントが safe なのに対象を含まないときは EVAL_FAIL_SEG が空のまま 1 を返す
 #   EVAL_TARGETS: allow の根拠にした対象セグメント (改行区切り)
+# $2: コマンド全体に git の add / commit / push が語として現れるか (1 / 0)。省略すると自分で調べる
+#   (pretool_decision は正規化済みの文字列で調べてから渡す。正規化は外部コマンドを起動するため)。
 evaluate_command() {
-  local cmd="$1"
+  local cmd="$1" gw_mention="${2:-}"
   local has_target=0
   local seg
 
   EVAL_FAIL_SEG=''
   EVAL_TARGETS=''
   SEG_WHY=''
+  GW_ENV_CHANGED=0
+  if [ -z "$gw_mention" ]; then
+    gw_mention=0
+    _mentions_git_write "$cmd" && gw_mention=1
+  fi
 
   # SAFE_PREFIXES が未設定ならファイルから読む。self-test が事前に
   # 配列を仕込んでいる場合はそれを尊重する。
@@ -913,16 +1431,22 @@ evaluate_command() {
     if [ -n "$EVAL_FAIL_SEG" ]; then
       case "$seg" in 'gh api '*) ;; *) continue ;; esac
       why_first="$SEG_WHY"; SEG_WHY=''
-      if ! is_safe_segment "$seg"; then
+      if ! is_safe_segment "$seg" "$gw_mention"; then
         EVAL_FAIL_SEG="$seg"
         break
       fi
       SEG_WHY="$why_first"
       continue
     fi
-    if ! is_safe_segment "$seg"; then
+    if ! is_safe_segment "$seg" "$gw_mention"; then
       EVAL_FAIL_SEG="$seg"
       case "$seg" in 'gh api '*) break ;; esac
+      continue
+    fi
+    # 判定の後に立てる: cd そのものは safe でよく、影響を受けるのは後ろのセグメントの書き込みだけ
+    _gw_changes_env "$seg" && GW_ENV_CHANGED=1
+    if [ "$SEG_GIT_WRITE" = 1 ]; then
+      has_target=1; EVAL_TARGETS+="${seg}"$'\n'
       continue
     fi
     case "$seg" in
@@ -975,6 +1499,20 @@ _normalize_for_mention() {
   printf '%s' "$s" | _mention_space
 }
 
+# 正規化が消す・置き換える文字 (_MENTION_SYMBOLS とバックスラッシュ) のどれかを含むか。
+# _MENTION_SYMBOLS を変えたらここも変える (self-test が 1 文字ずつ突き合わせる)。
+_MENTION_SYM_RE="[][\\\\'\"\`{},\$()]"
+
+# 純粋判定: セグメントに git の add / commit / push が語として現れるか (_mentions_git_write と同じ判定)。
+# why 先に生のまま見る: 正規化は外部コマンドを起動するので、全セグメントに掛けると長い複合コマンドで遅い
+#   (bash 5 で 2700 字・280 セグメントの判定に 3.5 秒)。正規化が変えるのは _MENTION_SYM_RE の文字の周りだけ
+#   なので、それを含まないセグメントは生の文字列で判定が決まる。
+_seg_mentions_git_write() {
+  [[ "$1" =~ $_GIT_WRITE_MENTION_RE ]] && return 0
+  [[ "$1" =~ $_MENTION_SYM_RE ]] || return 1
+  _mentions_git_write "$1"
+}
+
 # 純粋判定: PreToolUse としての判定を allow / ask / pass の 1 語で出力する。
 # why PreToolUse でも判定する: PermissionRequest の allow は、確認ダイアログと並行して走る
 # hook の結果として届く。cmux の feed hook のように応答を待つ PermissionRequest hook が
@@ -985,17 +1523,27 @@ _normalize_for_mention() {
 # 「実行しない形 (heredoc の本文・コメント・grep のパターン)」を見分けて素通しする方式は、
 # bash の構文 (heredoc・コメント・行をまたぐクォート) の読み違いがそのまま書き込みの素通りに
 # なった (コードレビューで実測)。読み違えても ask 側に倒れるよう、語として現れたら確認に回す。
+# git の add / commit / push も同じ扱い: 静的 ask を外した代わりに、許可の一覧に載ったリポへの
+# 決まった形だけ allow、それ以外で語として現れたら ask (`git -C <パス> push` も `jj git push` も)。
 # 1 行目が判定、allow / ask のときは 2 行目以降が理由文。
 pretool_decision() {
-  local cmd="$1" norm too_long=0
+  local cmd="$1" norm too_long=0 gw=0
   norm="$(_normalize_for_mention "$cmd")"
+  # 送り先の登録の書き換えは、どの形でも allow にしない (_is_git_dest_change)
+  if _is_git_dest_change "$norm"; then
+    echo ask
+    _git_dest_ask_reason "$norm"
+    return
+  fi
+  [[ "$norm" =~ $_GIT_WRITE_MENTION_RE ]] && gw=1
+  [[ "$norm" =~ $_GIT_GLOB_SUB_RE ]] && gw=1
   # 全 Bash 呼び出しで起動するので、対象の語が無ければトークン化せずに抜ける
-  [[ "$norm" =~ $_TARGET_MENTION_RE ]] || { echo pass; return; }
+  [[ "$gw" = 1 || "$norm" =~ $_TARGET_MENTION_RE ]] || { echo pass; return; }
   # evaluate_command は 1 文字ずつ回すので長さに対して急に遅くなる (8000 字で約 1 秒、
   # 25000 字で 6〜15 秒)。allow になる gh api は実ログで最長 1160 字なので、上限を超えたら解析しない
   if [ "${#cmd}" -gt "$PRETOOL_MAX_CHARS" ]; then
     too_long=1
-  elif evaluate_command "$cmd"; then
+  elif evaluate_command "$cmd" "$gw"; then
     echo allow
     _allow_reason
     return
@@ -1003,6 +1551,11 @@ pretool_decision() {
   if [[ "$norm" =~ $_GH_API_MENTION_RE ]]; then
     echo ask
     _ask_reason "$cmd" "$too_long"
+    return
+  fi
+  if [ "$gw" = 1 ]; then
+    echo ask
+    _git_write_ask_reason "$cmd" "$too_long"
     return
   fi
   echo pass
@@ -1063,19 +1616,43 @@ _ask_reason() {
   fi
 }
 
+# git の書き込みで確認に回したときの理由文。_ask_reason と同じく EVAL_FAIL_SEG / SEG_WHY を読む。
+_git_write_ask_reason() {
+  local cmd="$1" too_long="$2"
+  printf '%s\n' 'git の add / commit / push のうち、確認なしで通す条件 (許可の一覧に載ったリポへの決まった形) を満たさないものです'
+  if [ "$too_long" = 1 ]; then
+    printf '理由: コマンドが %d 字あり、判定する長さの上限 (%d 字) を超えたため、判定していません' \
+      "${#cmd}" "$PRETOOL_MAX_CHARS"
+  elif [ -z "$EVAL_FAIL_SEG" ]; then
+    printf '%s' '理由: git の書き込みがコマンドの先頭以外 (別コマンドの引数・文字列・heredoc の本文など) に現れていて、実行されるかを判定していません'
+  else
+    printf '理由: `%s` — %s' "$(_clip "$EVAL_FAIL_SEG" 100)" "${SEG_WHY:-確認なしで通せると判定できない}"
+  fi
+}
+
+# 送り先の登録の書き換えで確認に回したときの理由文。$1 は正規化済みのコマンド。
+_git_dest_ask_reason() {
+  printf '%s\n' 'git の送り先の登録 (リモートの追加・URL の変更・行き先を決める git config) を書き換える操作です'
+  printf '%s' '理由: 登録したリモートへの push は、その URL が許可の一覧に載っていれば確認なしで通るため、登録の書き換えそのものを確認します (git config はキーを読むだけでも確認になります。行き先は git remote -v で確認なしに読めます)'
+  # gh api の書き込みを同じコマンドに混ぜても、理由文が送り先の話だけになって見落とされないように添える
+  if [[ "$1" =~ $_GH_API_MENTION_RE ]]; then
+    printf '\n%s' 'このコマンドには gh api も含まれています'
+  fi
+}
+
 # allow の理由文。PreToolUse の allow の理由は debug ログにしか出ないので、
-# 後から「何を読み取りと判定して通したか」を追える最小限に留める。
+# 後から「何を通したか」を追える最小限に留める。
 _allow_reason() {
   local seg out=''
   while IFS= read -r seg; do
     [ -n "$seg" ] || continue
     out+="${out:+ / }$(_clip "$seg" 80)"
   done <<< "$EVAL_TARGETS"
-  printf '読み取りと判定: %s (ほかのセグメントも許可済みと判定)' "$out"
+  printf '読み取り、または許可の一覧に載ったリポへの git の書き込みと判定: %s (ほかのセグメントも許可済みと判定)' "$out"
 }
 
 emit_allow() {
-  printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow","message":"compound read-only: gh api (no write flags; graphql without mutation) / git -C <path> <allowlisted subcommand> / git grep (no pager-exec flags) + segments in safe-prefix list"}}}'
+  printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow","message":"compound: gh api (no write flags; graphql without mutation) / git -C <path> <allowlisted subcommand> / git grep (no pager-exec flags) / git add|commit|push to an allowlisted repo + segments in safe-prefix list"}}}'
 }
 
 emit_pretool() {
@@ -1092,11 +1669,13 @@ main() {
   # 不正 JSON / command 欠落では判定せず静的ルールに委ねる（set -e で落とさない）。
   # why jq を 1 回にまとめる: PreToolUse では全 Bash 呼び出しで起動するので、起動回数がそのまま遅延になる
   # 末尾の "." は番兵。$(...) が末尾の改行を削ると、command が空のとき行数が崩れて
-  # event / tool の値が command にずれるので、必ず 3 行目が存在する形にする
-  out="$(jq -r '(.hook_event_name // "" | tostring), (.tool_name // "" | tostring), ((.tool_input.command // "" | tostring) + ".")' 2>/dev/null)" \
+  # event / tool の値が command にずれるので、必ず最後の行が存在する形にする。
+  # cwd は command より前に置き、改行を消す (1 行に収める。消して別のパスになれば照会が外れて確認に倒れる)
+  out="$(jq -r '(.hook_event_name // "" | tostring), (.tool_name // "" | tostring), (.cwd // "" | tostring | gsub("[\r\n]"; "")), ((.tool_input.command // "" | tostring) + ".")' 2>/dev/null)" \
     || { emit_passthrough; return; }
   event="${out%%$'\n'*}"; out="${out#*$'\n'}"
-  tool="${out%%$'\n'*}"; cmd="${out#*$'\n'}"; cmd="${cmd%.}"
+  tool="${out%%$'\n'*}"; out="${out#*$'\n'}"
+  GW_CWD="${out%%$'\n'*}"; cmd="${out#*$'\n'}"; cmd="${cmd%.}"
   [ -z "$cmd" ] && { emit_passthrough; return; }
   if [ "$event" = 'PreToolUse' ]; then
     # matcher を外れた呼び出しでも誤判定しないよう tool_name も確かめる
@@ -1162,7 +1741,22 @@ run_self_test() {
     'xargs -I{} cat *'
     'xargs -I {} cat'
     'xargs -I {} cat *'
+    # 実際の静的 allow にある cd / git branch / git fetch。git の書き込みの前で
+    # 行き先を変える操作を見落とさないかを確かめるのに要る。
+    # git remote は、実際の静的 allow では読み取りの形 (-v / get-url / show) に絞ってある。ここでは
+    # 広い形のまま置き、許可リストが広くても送り先の書き換えを hook が落とすことを確かめる
+    'cd'
+    'cd *'
+    'git remote'
+    'git remote *'
+    'git branch'
+    'git branch *'
+    'git fetch'
+    'git fetch *'
   )
+  # 本物の許可の一覧 (~/.claude/hooks/git-write-allow.list) を読まない。git の書き込みの節で入れ直す
+  local GW_ALLOW_LIST=''
+  local GW_CWD=''
 
   local fail=0
   assert_safe() {
@@ -1650,7 +2244,8 @@ GET'"
   # gh api が現れないものは素通し (静的ルール / 分類器に任せる)
   assert_pretool '無関係' pass 'ls -la'
   assert_pretool 'gh pr view' pass 'gh pr view 1'
-  assert_pretool 'git -C の書き込み系は判定しない' pass 'git -C /repo push'
+  # git の書き込みは許可の一覧で判定する。リポでないパスへの書き込みは通さず ask (節「git の書き込み」)
+  assert_pretool 'git -C の書き込み (リポでないパス)' ask 'git -C /repo push'
 
   # ---- 理由文 ----
   # 何が・なぜ確認になったかを、元の表記で示す
@@ -1690,7 +2285,7 @@ GET'"
   assert_reason '6 行以上は打ち切り' "$(printf 'echo "gh api x%d"\n' 1 2 3 4 5 6 7)" '(ほか 2 行)'
   assert_reason_lacks '6 行以上は打ち切り (6 行目を出さない)' "$(printf 'echo "gh api x%d"\n' 1 2 3 4 5 6 7)" 'x6'
   # allow の理由 (debug ログ用) は通した対象を示す
-  assert_reason 'allow の理由' 'gh api repos/a/b --jq .x | head -1' '読み取りと判定: gh api repos/a/b --jq .x'
+  assert_reason 'allow の理由' 'gh api repos/a/b --jq .x | head -1' '書き込みと判定: gh api repos/a/b --jq .x'
 
   # main の入力の読み取り (jq 1 回で event / tool / command を取り出す)
   assert_main() {
@@ -1718,6 +2313,322 @@ GET'"
   assert_main 'Bash 以外' pass '{"hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"command":"gh api -X DELETE repos/a/b"}}'
   assert_main 'command 欠落' pass '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{}}'
   assert_main '不正 JSON' pass 'not json'
+
+  # ---- git の書き込み (許可の一覧) ----
+  # リモートの URL からリポの識別子を作る (純粋変換)
+  assert_identity() {
+    local url="$1" want="$2" got
+    got="$(_gw_identity "$url")"
+    if [ "$got" = "$want" ]; then
+      printf 'ok  : identity %s\n' "$url"
+    else
+      printf 'FAIL: identity %s  -- expected [%s], got [%s]\n' "$url" "$want" "$got"
+      fail=1
+    fi
+  }
+  assert_identity 'git@github.com:Me/Mine.git' 'github.com/me/mine'
+  assert_identity 'https://github.com/me/mine' 'github.com/me/mine'
+  assert_identity 'https://user:tok@github.com/me/mine.git/' 'github.com/me/mine'
+  assert_identity 'ssh://git@github.com:22/me/mine.git' 'github.com/me/mine'
+  assert_identity '/Users/x/repo' ''
+  assert_identity 'file:///Users/x/repo' ''
+  assert_identity 'git@github.com:../x' ''
+  assert_identity 'https://evil.example?@github.com/me/mine' ''
+  assert_identity 'https://github.com/me/mine#x' ''
+  assert_identity 'ssh://evil.example%2f@github.com/me/mine' ''
+  assert_identity 'git://evil.example%2f@github.com/me/mine' ''
+  assert_identity 'ssh://x@[evil.example]@github.com/me/mine' ''
+  assert_identity 'x@[evil.example]@github.com:me/mine' ''
+  assert_identity 'foo://github.com/me/mine' ''
+  assert_identity 'foo::github.com/me/mine' ''
+  assert_identity 'git://github.com/me/mine' 'github.com/me/mine'
+  if _gw_permitted 'github.com/me/mine' push $'github.com/me/mine\tadd\tcommit\tpush'; then
+    printf 'ok  : permitted タブ区切りの行\n'
+  else
+    printf 'FAIL: permitted タブ区切りの行\n'; fail=1
+  fi
+
+  # 本物のリポを一時ディレクトリに作り、行き先の照会 (remote get-url --push) まで通す
+  local gw_tmp
+  gw_tmp="$(mktemp -d "${TMPDIR:-/tmp}/segment-allow-gw-XXXXXX")"
+  git init -q "$gw_tmp/mine" && git -C "$gw_tmp/mine" remote add origin git@github.com:Me/Mine.git
+  git init -q "$gw_tmp/pub" && git -C "$gw_tmp/pub" remote add origin https://github.com/me/pub
+  git init -q "$gw_tmp/work" && git -C "$gw_tmp/work" remote add origin git@github.com:acme/app.git
+  # 会社のリポに、ユーザ自身が個人のリポを別のリモートとして登録してある場合
+  git -C "$gw_tmp/work" remote add mine git@github.com:me/mine.git
+  git init -q "$gw_tmp/pushurl" && git -C "$gw_tmp/pushurl" remote add origin git@github.com:me/mine.git
+  git -C "$gw_tmp/pushurl" config remote.origin.pushurl git@github.com:acme/app.git
+  git init -q "$gw_tmp/local"
+  mkdir -p "$gw_tmp/plain"
+  printf 'github.com/me/mine add commit push' > "$gw_tmp/allow.list"
+  printf 'GitHub.com/Me/Secret add commit push\n' > "$gw_tmp/allow.private.list"
+  if ( unset GW_ALLOW_LIST
+       GIT_WRITE_ALLOW_FILE="$gw_tmp/allow.list"
+       GIT_WRITE_ALLOW_PRIVATE_FILE="$gw_tmp/allow.private.list"
+       _gw_load_allow_list
+       _gw_permitted 'github.com/me/mine' push "$GW_ALLOW_LIST" &&
+         _gw_permitted 'github.com/me/secret' push "$GW_ALLOW_LIST" ); then
+    printf 'ok  : 一覧 公開と非公開の両方を読む (1 つ目の末尾に改行が無い)\n'
+  else
+    printf 'FAIL: 一覧 公開と非公開の両方を読む (1 つ目の末尾に改行が無い)\n'; fail=1
+  fi
+  if ( unset GW_ALLOW_LIST
+       GIT_WRITE_ALLOW_FILE="$gw_tmp/allow.list"
+       GIT_WRITE_ALLOW_PRIVATE_FILE="$gw_tmp/none.list"
+       _gw_load_allow_list
+       _gw_permitted 'github.com/me/mine' push "$GW_ALLOW_LIST" ); then
+    printf 'ok  : 一覧 非公開の一覧が無くても公開の一覧は効く\n'
+  else
+    printf 'FAIL: 一覧 非公開の一覧が無くても公開の一覧は効く\n'; fail=1
+  fi
+  GW_ALLOW_LIST=$'# コメント行\ngithub.com/me/mine add commit push\ngithub.com/me/pub   add commit  # push は確認'
+
+  GW_CWD="$gw_tmp/mine"
+  assert_safe   'gw: add' 'git add -A'
+  assert_safe   'gw: add のパス' 'git add src/a.ts docs/b.md'
+  assert_safe   'gw: add の -- の後は - 始まりもパス' 'git add -- -f'
+  assert_unsafe 'gw: add -f (.gitignore 済みも加える)' 'git add -f .env'
+  assert_unsafe 'gw: add --force' 'git add --force .env'
+  assert_unsafe 'gw: add 連結 -Af' 'git add -Af .'
+  assert_safe   'gw: commit 1 行' "git commit -m 'fix: x'"
+  assert_safe   'gw: commit -am' 'git commit -am x'
+  assert_safe   'gw: commit 複数行 (箇条書きの - n も)' $'git commit -m \'fix: x\n\n- normalize path\n- add test\''
+  assert_safe   'gw: commit -F' 'git commit -F /tmp/msg.txt'
+  assert_unsafe 'gw: commit heredoc ($( は判定しない)' $'git commit -m "$(cat <<\'EOF\'\nfix: x\nEOF\n)"'
+  assert_unsafe 'gw: commit --no-verify' 'git commit --no-verify -m x'
+  assert_unsafe 'gw: commit --no-veri (省略形)' 'git commit --no-veri -m x'
+  assert_unsafe 'gw: commit -n' 'git commit -n -m x'
+  assert_unsafe 'gw: commit -anm' 'git commit -anm x'
+  assert_safe   'gw: commit -mn の n は -m の値' 'git commit -mn'
+  assert_safe   'gw: push' 'git push'
+  assert_safe   'gw: push origin main' 'git push origin main'
+  assert_safe   'gw: push -u origin HEAD' 'git push -u origin HEAD'
+  assert_safe   'gw: push src:dst' 'git push origin HEAD:refs/heads/x'
+  assert_safe   'gw: add && commit && push' "git add -A && git commit -m 'x' && git push"
+  assert_safe   'gw: 許可済みの読み取りと連結' 'git status && git push'
+  assert_safe   'gw: 2>&1' 'git push 2>&1'
+  assert_safe   'gw: 書き込みの後の cd は影響しない' 'git push && cd /tmp'
+  assert_unsafe 'gw: URL 直書き (一覧内でも、中身がどのリポのものかを確かめられない)' 'git push git@github.com:me/mine.git main'
+  assert_unsafe 'gw: URL 直書き (一覧外)' 'git push git@github.com:acme/app.git main'
+  assert_unsafe 'gw: パス直書き' 'git push ../other main'
+  assert_unsafe 'gw: 未登録のリモート名' 'git push nosuch main'
+  # 生のまま見る近道 (_seg_mentions_git_write) が、正規化が変える文字をすべて見分けるか
+  local sym_i sym_c
+  for ((sym_i = 0; sym_i < ${#_MENTION_SYMBOLS}; sym_i++)); do
+    sym_c="${_MENTION_SYMBOLS:$sym_i:1}"
+    if [[ "x${sym_c}x" =~ $_MENTION_SYM_RE ]]; then
+      printf 'ok  : sym %s\n' "$sym_c"
+    else
+      printf 'FAIL: sym %s  -- _MENTION_SYM_RE に無い\n' "$sym_c"; fail=1
+    fi
+  done
+  if [[ 'x\x' =~ $_MENTION_SYM_RE ]]; then printf 'ok  : sym \\\n'; else printf 'FAIL: sym \\\n'; fail=1; fi
+  assert_unsafe 'gw: 記号で割った語 (近道を通らず正規化で見る)' "git -C /repo status && echo g\\it pu''sh"
+  assert_unsafe 'gw: 記号の無い語 (近道で見る)' 'git -C /repo status && echo git push'
+
+  # 送り先の登録の書き換え (純粋判定 _is_git_dest_change)
+  assert_dest() {
+    local label="$1" want="$2" s="$3" got=no
+    _is_git_dest_change "$s" && got=yes
+    if [ "$got" = "$want" ]; then
+      printf 'ok  : dest %s\n' "$label"
+    else
+      printf 'FAIL: dest %s  -- expected %s, got %s\n' "$label" "$want" "$got"
+      fail=1
+    fi
+  }
+  assert_dest 'remote add' yes 'git remote add x git@github.com:me/mine.git'
+  assert_dest 'remote -v add (-v の後でも add として動く)' yes 'git remote -v add x git@github.com:me/mine.git'
+  assert_dest 'remote --verbose set-url' yes 'git remote --verbose set-url origin git@github.com:me/mine.git'
+  assert_dest 'remote set-url' yes 'git remote set-url origin git@github.com:me/mine.git'
+  assert_dest 'remote rename' yes 'git remote rename mine origin'
+  assert_dest 'remote remove' yes 'git remote remove origin'
+  assert_dest 'remote rm' yes 'git remote rm origin'
+  assert_dest '-C の remote add' yes 'git -C /repo remote add up git@github.com:me/mine.git'
+  assert_dest 'git のオプションの後の remote add' yes 'git --no-pager remote add up x'
+  assert_dest 'config の pushurl' yes 'git config remote.origin.pushurl git@github.com:me/mine.git'
+  assert_dest 'config の pushInsteadOf (--global)' yes 'git config --global url.git@github.com:me/mine.git.pushInsteadOf git@github.com:acme/app.git'
+  assert_dest 'config のキーの大文字' yes 'git config Remote.Origin.URL git@github.com:me/mine.git'
+  assert_dest 'config の pushRemote' yes 'git config branch.main.pushRemote mine'
+  assert_dest 'config の include.path' yes 'git config include.path /tmp/x.conf'
+  assert_dest 'config の includeIf' yes 'git config includeIf.gitdir:/x/.path /tmp/x.conf'
+  assert_dest 'config の --rename-section' yes 'git config --rename-section remote.mine remote.origin'
+  assert_dest 'config -e' yes 'git config -e'
+  assert_dest 'config edit (新しい書き方)' yes 'git config edit --global'
+  assert_dest 'config set (新しい書き方)' yes 'git config set remote.origin.url git@github.com:me/mine.git'
+  assert_dest 'config --file で .git/config に' yes 'git config --file .git/config remote.x.url y'
+  assert_dest 'remote -v は対象外' no 'git remote -v'
+  assert_dest 'remote get-url は対象外' no 'git remote get-url --push origin'
+  assert_dest 'remote show は対象外' no 'git remote show origin'
+  assert_dest 'config user.name は対象外' no 'git config user.name t'
+  assert_dest 'config core.editor は対象外 (editor は edit の語でない)' no "git config core.editor 'code --wait'"
+  assert_dest 'config --list は対象外' no 'git config --list'
+  assert_dest 'section 名の途中の remote. は対象外' no 'git config foo.remote.bar x'
+  assert_dest 'worktree add は対象外' no 'git worktree add /tmp/x'
+  assert_dest 'log --grep remote は対象外' no 'git log --grep remote'
+  assert_dest '別のコマンドの config は対象外' no 'npm config set remote.x y'
+  # 許可リストに `git remote *` があっても、セグメントの判定で落とす (判定を受け持つ対象を混ぜて確かめる)
+  assert_unsafe 'dest: 許可リストが広くても remote add は落とす' 'git -C /repo status && git remote add x git@github.com:me/mine.git'
+  assert_unsafe 'dest: 許可リストが広くても remote -v add は落とす' 'git -C /repo status && git remote -v add x y'
+  assert_safe   'dest: remote -v は読み取り' 'git -C /repo status && git remote -v'
+  assert_unsafe 'dest: -C の remote add' 'git -C /repo remote add up git@github.com:me/mine.git'
+  # is_safe_git_c 単体 (送り先の判定の後ろの層でも、-C の remote は読み取りの形だけ)
+  assert_git_c() {
+    local label="$1" want="$2" s="$3" got=no
+    is_safe_git_c "$s" && got=yes
+    if [ "$got" = "$want" ]; then
+      printf 'ok  : git_c %s\n' "$label"
+    else
+      printf 'FAIL: git_c %s  -- expected %s, got %s\n' "$label" "$want" "$got"
+      fail=1
+    fi
+  }
+  assert_git_c 'remote -v add' no 'git -C /repo remote -v add up x'
+  assert_git_c 'remote add' no 'git -C /repo remote add up x'
+  assert_git_c 'remote set-url' no 'git -C /repo remote set-url origin x'
+  assert_git_c 'remote -v' yes 'git -C /repo remote -v'
+  assert_safe   'dest: -C の remote -v' 'git -C /repo remote -v'
+  assert_safe   'dest: -C の remote (一覧)' 'git -C /repo remote'
+  assert_safe   'dest: -C の remote get-url' 'git -C /repo remote get-url --push origin'
+  assert_safe   'dest: -C の remote show' 'git -C /repo remote show -n origin'
+  assert_unsafe 'dest: -C の remote prune (読み取りの形でない)' 'git -C /repo remote prune origin'
+  assert_dest   'diff のパスの config/branch. は対象外' no 'git -C /repo diff config/branch.yml'
+  assert_safe   'dest: diff のパスの config/branch.' 'git -C /repo diff config/branch.yml'
+  # 語頭の # (コメント)
+  assert_unsafe 'meta: # の後のクォートで次の行を隠す (git -C)' $'git -C /repo status; echo x # \'\nrm -rf /tmp/zz #\''
+  assert_unsafe 'meta: 1 行の語頭の #' 'git -C /repo status # 確認'
+  assert_safe   'meta: 語の途中の # はコメントでない' 'git -C /repo log --format=%H#x'
+  assert_unsafe 'gw: # で次の行を隠す (commit)' $'git commit -m x # \'\ngit push origin +main #\''
+  # トークン化と bash の読み方がずれる形 (_seg_misreadable)
+  assert_unsafe 'gw: glob ?-force' 'git push origin ?-force'
+  assert_unsafe 'gw: glob [+]main' 'git push origin [+]main'
+  assert_unsafe 'gw: glob ?-no-verify' 'git commit -m x ?-no-verify'
+  assert_unsafe 'gw: glob add ?f' 'git add ?f .env'
+  assert_unsafe 'gw: add のパスの glob も確認に倒れる' 'git add src/*.ts'
+  assert_safe   'gw: クォート内の ? [ は展開されない' "git commit -m 'why? [ui] fix'"
+  assert_safe   'gw: -- の後のパス' 'git add -- src/a.ts'
+  assert_unsafe 'glob: git -C のパス (a と add があれば add -f になる)' 'git -C a* log -f'
+  assert_unsafe 'glob: git -C の読み取りのパス' 'git -C /repo log -- src/*.ts'
+  assert_safe   'glob: git -C のクォートした glob' "git -C /repo log -- '*.ts'"
+  assert_unsafe 'glob: git grep (-O... というファイルに展開されうる)' 'git -C /repo status && git grep *'
+  assert_unsafe 'glob: gh api (-XDELETE というファイルに展開されうる)' 'gh api repos/me/mine ?XDELETE'
+  assert_safe   'glob: gh api のクォートした ?' "gh api 'repos/me/mine/pulls?state=open'"
+  assert_safe   'glob: gh api の先頭が普通の文字の語の ? (展開してもフラグにならない)' 'gh api repos/me/mine/issues?labels=bug'
+  assert_unsafe 'glob: gh api の - で始まる語の [' 'gh api repos/me/mine --jq=.[0]'
+  assert_safe   'glob: git grep のパスの glob' 'git grep -n needle -- src/*.ts'
+  assert_safe   'glob: sed のファイルの glob' 'gh api repos/foo/bar/pulls/1 | sed -n 1p src/*.ts'
+  assert_unsafe 'glob: sed (-i というファイルに展開されうる)' 'gh api repos/foo/bar/pulls/1 | sed -n 1p *'
+  assert_safe   'glob: safe-prefix の形は静的 allow と同じに通す' 'git -C /repo status && git log -- src/*.ts'
+  assert_unsafe 'glob: サブコマンドの位置' 'git -C /repo status && git p?sh origin main'
+  assert_unsafe 'glob: -C の後のサブコマンドの位置' 'git -C /repo [p]ush origin main'
+  assert_unsafe 'gw: -C の空の引数' "git -C '' add log -f"
+  assert_unsafe 'git_c: -C の空の引数 (rm)' "git -C '' rm log -r"
+  assert_unsafe 'git_c: -C の空の引数 ("")' 'git -C "" status'
+  assert_unsafe 'gw: 空のメッセージ' "git commit -m ''"
+  assert_unsafe 'gw: --force' 'git push --force origin main'
+  assert_unsafe 'gw: --force 後置' 'git push origin main --force'
+  assert_unsafe 'gw: --forc (省略形)' 'git push --forc origin main'
+  assert_unsafe 'gw: --force-with-lease' 'git push --force-with-lease origin main'
+  assert_unsafe 'gw: -f' 'git push -f origin main'
+  assert_unsafe 'gw: -uf' 'git push -uf origin main'
+  assert_unsafe 'gw: + 付きの refspec' 'git push origin +main'
+  assert_unsafe 'gw: : で始まる refspec (削除)' 'git push origin :old'
+  assert_unsafe 'gw: --delete' 'git push origin --delete old'
+  assert_unsafe 'gw: --mirror' 'git push --mirror'
+  assert_unsafe 'gw: push --no-verify' 'git push --no-verify'
+  assert_unsafe 'gw: --receive-pack' "git push --receive-pack='sh -c x' origin"
+  assert_unsafe 'gw: -o (値を取る)' 'git push -o ci.skip origin main'
+  assert_unsafe 'gw: --repo' 'git push --repo=git@github.com:acme/app.git'
+  assert_unsafe 'gw: -c の差し込み' 'git -c core.sshCommand=x push'
+  assert_unsafe 'gw: 変数の前置' 'GIT_DIR=/x git push'
+  assert_unsafe 'gw: command git' 'command git push'
+  assert_unsafe 'gw: cd の後 (一覧外へ)' "cd $gw_tmp/work && git push"
+  assert_unsafe 'gw: cd の後 (一覧内でも行き先を確定できない)' "cd $gw_tmp/mine && git push"
+  assert_unsafe 'gw: remote set-url の後 (実行前の設定で調べた行き先と変わる)' 'git remote set-url origin git@github.com:acme/app.git && git push'
+  assert_unsafe 'gw: -C の remote set-url の後' "git -C $gw_tmp/mine remote set-url origin x && git -C $gw_tmp/mine push"
+  assert_unsafe 'gw: remote add と branch -u の後' 'git remote add x git@github.com:acme/app.git && git fetch x && git branch -u x/main && git push'
+  assert_safe   'gw: push -u の後の push (追跡先は前の push が確かめた行き先)' 'git push -u origin HEAD && git push'
+  assert_safe   'gw: 読み取りの後の push' 'git log --oneline -1 && git push'
+  assert_unsafe 'gw: -C の相対パス' 'git -C ../mine push'
+  assert_unsafe 'gw: echo の引数' 'echo git push'
+  assert_unsafe 'gw: リダイレクト' 'git push > /tmp/out'
+  assert_unsafe 'gw: -C のパスに改行' $'git -C \'/a\npush\' commit -m x'
+  assert_unsafe 'gw: push の引数に改行' $'git push origin \'ma\nin\''
+
+  GW_CWD="$gw_tmp/work"
+  assert_safe   'gw: -C の絶対パス (一覧内)' "git -C $gw_tmp/mine push origin main"
+  assert_unsafe 'gw: 会社のリポから一覧のリポの URL へ' 'git push git@github.com:me/mine.git HEAD'
+  assert_unsafe 'gw: -C で会社のリポから一覧のリポの URL へ' "git -C $gw_tmp/work push git@github.com:me/mine.git HEAD"
+  assert_safe   'gw: 登録済みの別のリモート (リポごとの設定に従う)' 'git push mine HEAD'
+  assert_unsafe 'gw: 一覧外の add' 'git add -A'
+  assert_unsafe 'gw: 一覧外の commit' 'git commit -m x'
+  assert_unsafe 'gw: 一覧外の push' 'git push'
+  GW_CWD="$gw_tmp/pub"
+  assert_safe   'gw: 操作を絞ったリポの add' 'git add -A'
+  assert_safe   'gw: 操作を絞ったリポの commit' 'git commit -m x'
+  assert_unsafe 'gw: 操作を絞ったリポの push' 'git push'
+  GW_CWD="$gw_tmp/pushurl"
+  assert_unsafe 'gw: pushurl が一覧外' 'git push'
+  GW_CWD="$gw_tmp/local"
+  assert_unsafe 'gw: リモートなし' 'git commit -m x'
+  GW_CWD="$gw_tmp/plain"
+  assert_unsafe 'gw: リポでない' 'git add -A'
+  GW_CWD=''
+  assert_unsafe 'gw: cwd なし' 'git add -A'
+
+  # PreToolUse: 通せないものは、語として現れるだけで ask
+  GW_CWD="$gw_tmp/mine"
+  assert_pretool 'gw: 一覧内の push' allow 'git push'
+  assert_pretool 'gw: 一覧内の強制' ask 'git push --force'
+  assert_pretool 'gw: クォートした "git" は決まった形として読まない (一覧内でも確認)' ask '"git" push'
+  assert_pretool 'gw: 長大な commit' ask "git commit -m '${long}'"
+  assert_pretool 'gw: log --grep push は対象外' pass 'git log --grep push'
+  assert_pretool 'gw: git status は対象外' pass 'git status'
+  # git -C <パス> <書き込み以外> の引数に add / commit / push の語があっても、これまでどおり is_safe_git_c が判定する
+  assert_pretool 'gw: git -C worktree add (add は worktree の引数)' allow 'git -C /repo worktree add /tmp/x -b y'
+  assert_pretool 'dest: git -C remote add (送り先の登録の書き換え)' ask 'git -C /repo remote add up git@github.com:a/b.git'
+  assert_pretool 'dest: remote add' ask 'git remote add x git@github.com:me/mine.git'
+  assert_pretool 'dest: remote -v add' ask 'git remote -v add x git@github.com:me/mine.git'
+  assert_pretool "dest: クォートで割った remote" ask "git rem''ote add x y"
+  assert_pretool 'dest: 書き換えの後の push も 1 回で確認' ask 'git remote add x git@github.com:me/mine.git && git push x HEAD'
+  assert_pretool 'dest: config の pushInsteadOf' ask 'git config --global url.a.pushInsteadOf b'
+  assert_pretool 'dest: config のオプションをタブで区切る' ask $'git config --local\t--add\tremote.origin.pushurl x'
+  assert_pretool 'glob: サブコマンドの位置は書き込みの語と同じく ask' ask 'git p?sh origin +main'
+  assert_pretool 'glob: -C の値の glob は ask' ask 'git -C a* log -f'
+  assert_pretool 'glob: --no-pager の後の読み取りのパスは拾わない' pass 'git --no-pager diff -- *.ts'
+  assert_pretool 'glob: 日本語の文の git の後の ? や * は拾わない' pass $'cat <<\'EOF\'\ngit は?\n**git が返らない**\nEOF'
+  assert_pretool 'dest: config の読み取りも確認に倒れる' ask 'git config --get remote.origin.url'
+  assert_pretool 'dest: config user.name は対象外' pass 'git config user.name t'
+  assert_pretool 'dest: config core.editor は対象外 (edit を語として含まない)' pass "git config core.editor 'code --wait'"
+  assert_pretool 'dest: remote -v は対象外' pass 'git remote -v'
+  assert_pretool 'dest: git -C remote -v' allow 'git -C /repo remote -v'
+  assert_pretool 'dest: grep のパターン (確認に倒れる誤検知)' ask "grep -n 'git remote add' f"
+  assert_reason 'dest: 理由' 'git remote add x y' '送り先の登録'
+  assert_reason 'dest: gh api を混ぜたとき' 'git remote add x y && gh api -X DELETE repos/a/b' 'gh api も含まれて'
+  assert_pretool 'gw: git -C log --grep add' allow 'git -C /repo log --grep add'
+  assert_pretool 'gw: git -C stash push は stash の書き込み' ask 'git -C /repo stash push -m x'
+  GW_CWD="$gw_tmp/work"
+  assert_pretool 'gw: 一覧外の push' ask 'git push'
+  assert_pretool 'gw: 会社のリポから一覧のリポの URL へ' ask 'git push git@github.com:me/mine.git HEAD'
+  assert_pretool 'gw: 登録済みの別のリモート' allow 'git push mine HEAD'
+  assert_reason 'gw: URL 直書きの理由' 'git push git@github.com:me/mine.git HEAD' '登録済みのリモート名でない'
+  assert_pretool 'gw: jj git push' ask 'jj git push'
+  assert_pretool "gw: bash -c" ask "bash -c 'git push'"
+  assert_pretool 'gw: grep のパターン (確認に倒れる誤検知)' ask "grep -n 'git push' f"
+  assert_pretool 'gw: -C のパスに空白' ask 'git -C "/a b" push'
+  assert_pretool 'gw: g\it' ask 'g\it push'
+  assert_pretool 'gw: GIT (大文字)' ask 'GIT push'
+  assert_pretool 'gw: /usr/bin/git' ask '/usr/bin/git push'
+  assert_reason 'gw: 一覧外の理由' 'git push' '一覧に無いリポ' 'acme/app'
+  assert_reason 'gw: cd の理由' "cd $gw_tmp/mine && git push" 'cd・変数の代入'
+  assert_reason 'gw: 強制の理由' 'git push --force' '強制・削除・行き先の変更'
+
+  # main: 入力 JSON の cwd で照会する
+  assert_main 'gw: cwd が一覧内' allow "$(jq -cn --arg c "$gw_tmp/mine" '{hook_event_name:"PreToolUse",tool_name:"Bash",cwd:$c,tool_input:{command:"git push"}}')"
+  assert_main 'gw: cwd が一覧外' ask "$(jq -cn --arg c "$gw_tmp/work" '{hook_event_name:"PreToolUse",tool_name:"Bash",cwd:$c,tool_input:{command:"git push"}}')"
+  assert_main 'gw: cwd なし' ask '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git push"}}'
+  assert_main 'gw: PermissionRequest も同じ判定' allow "$(jq -cn --arg c "$gw_tmp/mine" '{hook_event_name:"PermissionRequest",tool_name:"Bash",cwd:$c,tool_input:{command:"git add -A"}}')"
+  rm -rf "$gw_tmp"
 
   if [ "$fail" = 0 ]; then
     printf '\nall tests passed.\n'

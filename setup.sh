@@ -19,6 +19,7 @@ TARGETS=(
   "statusline:statusLine ラッパ・ccstatusline の表示設定・RunCat Neo 用スナップショット生成・キャッシュ寿命ゲージのリンク"
   "reflect:reflect 無人実行 (SessionEnd hook + launchd 夜間ドライバ)"
   "cmux-pill:cmux のサイドバーピル塗り替え常駐 (launchd)"
+  "cmux-sidebars:cmux の自作サイドバー (cmux/sidebars/my-btop.js) を ~/.config/cmux/sidebars へ"
   "prefixes:segment-allow.prefixes を permissions.allow から再生成 (claude-settings の後)"
   "mcp:mcp/ 配下のヘルパーをリンクし、settings.local/<env>.json の mcpServers を ~/.claude.json へマージ"
 )
@@ -1092,6 +1093,13 @@ target_cmux_pill() {
   else
     echo "警告: com.crgstar.cmux-pill の launchctl bootstrap に失敗しました"
   fi
+}
+
+# why ファイル単位でリンクする: ~/.config/cmux/sidebars には cmux がテンプレートを入れるので、
+#      ディレクトリごとリンクすると、cmux が入れたファイルが dotfiles 側に紛れ込む
+target_cmux_sidebars() {
+  link_file "$DOTFILES_DIR/cmux/sidebars/my-btop.js" \
+    "$HOME/.config/cmux/sidebars/my-btop.js"
 }
 
 # why: segment-allow.sh の safe-prefix を静的 allow から派生させる。

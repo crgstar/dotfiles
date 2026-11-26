@@ -16,6 +16,13 @@
 //
 // 元: cmux 0.65.2 同梱の CustomSidebarTemplates/btop-agents.js
 //     (https://github.com/manaflow-ai/cmux の Examples/CustomSidebars/btop-agents.js)
+// 2026-11-26 の変更:
+//   - 灰色の注記を濃くする (tertiary → primary の 75%)。点線の基準線と空のメーターも 1 段濃くする
+//   - 選択していない行の色の線も、選択中と同じ濃さで描く
+//   - 名前の右にコンテキスト使用率のドーナツを出す。値は進捗欄のうち label が "ctx" のもの
+//     (Claude Code のステータスラインから cmux set-progress で送る)。進捗のメーターには出さない
+//   - 右クリックで行の下に区切り線を引く / 消す。位置はワークスペースの説明欄に印を書いて残す
+//   - PR 番号と未読数を折り返さない
 //
 // 以下は元のテンプレートの説明:
 //
@@ -24,8 +31,7 @@
 // minutes, a state glyph, and a tiny progress meter; the header graphs how
 // many workspaces are busy right now. Click a row to jump to the workspace,
 // drag to reorder, click the ALL/BUSY chip to hide quiet workspaces.
-//   cp Examples/CustomSidebars/btop-agents.js ~/.config/cmux/sidebars/
-//   cmux sidebar select btop-agents          (or: cmux sidebar open btop-agents)
+//   cmux sidebar select my-btop          (or: cmux sidebar open my-btop)
 //
 // History lives in this sidebar, sampled once per clock tick, so graphs start
 // when the sidebar loads. Sessions that are already working backfill from
@@ -52,8 +58,82 @@ const SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 // No yellow: system yellow braille dots wash out on a light sidebar.
 const ROW_HEAT = ["green", "green", "orange", "orange"];
 const TOP_HEAT = ["teal", "teal", "green", "green", "green", "orange", "orange", "red"];
-const FLOOR = "quaternary"; // the dotted baseline under an idle graph
+const FLOOR = "tertiary"; // the dotted baseline under an idle graph
 const PR_COLOR = { open: "green", merged: "purple", closed: "red" };
+
+// 注記の文字 (状態・グラフの注記・選んでいないチップ)。tertiary では薄すぎるので primary を薄めて使う
+const DIM = { color: "primary", opacity: 0.75 };
+
+// コンテキスト使用率のドーナツ。色は Claude Code のダークテーマの値 (通常は blue、70% から warning、
+// 90% から error)。境目は Claude Code 公式のステータスライン作例に合わせている
+// why 棒を放射状に並べる: JS 版には円弧を描く .trim が無い
+const CTX = {
+  label: "ctx",
+  size: 14,
+  thick: 1.2,
+  // 中の数字と同じ 10% 刻み。1 個の幅は円周 (約 44) の 10 分の 1 より少し広くして、隙間を見せない
+  segments: 10,
+  segmentWidth: 4.6,
+  alpha: "99",
+  track: "#7f7f7f2a",
+  digitFont: 9,
+  digitWeight: "light",
+  color: "#82AADC",
+  warnAt: 0.7,
+  warnColor: "#FFC107",
+  dangerAt: 0.9,
+  dangerColor: "#FF6B80",
+};
+
+// 区切り線。位置はワークスペースの説明欄の 1 行として残す (cmux の保存データに入るので再起動後も残る)
+const DIVIDER = { mark: "[my-btop:divider]", height: 2.5, color: "secondary" };
+
+// ---------------------------------------------------------------------------
+// 純粋関数 (my-btop.test.js でテストする)
+// 中の数字はこの色をそのまま、輪はこれを薄めて使う
+// why 丸めた百分率で比べる: 数字と輪は丸めた値で決まるので、69.5% が「7」なのに通常色、とずれないように
+function ctxBaseColor(value) {
+  const percent = ctxPercent(value);
+  return percent >= CTX.dangerAt * 100 ? CTX.dangerColor
+    : percent >= CTX.warnAt * 100 ? CTX.warnColor : CTX.color;
+}
+
+function ctxColor(value) {
+  return ctxBaseColor(value) + CTX.alpha;
+}
+
+function ctxPercent(value) {
+  return Math.min(100, Math.max(0, Math.round(value * 100)));
+}
+
+// ドーナツの中に出す数字。円が小さく 2 桁では読めないので、10 の位だけを出す
+// (5% は "0"。100% は 1 桁に収まらないので "9" で止める)
+function ctxTens(value) {
+  return String(Math.floor(Math.min(99, ctxPercent(value)) / 10));
+}
+
+// 輪のうち塗る区切りの数。中の数字と同じ 10% 刻みにそろえる (47% なら 10 個中 4 個)
+function ctxFilled(value) {
+  return Math.floor((ctxPercent(value) * CTX.segments) / 100);
+}
+
+function hasDividerMark(description) {
+  return typeof description === "string"
+    && description.split("\n").some((line) => line.trim() === DIVIDER.mark);
+}
+
+function withoutDividerMark(description) {
+  return (typeof description === "string" ? description : "")
+    .split("\n")
+    .filter((line) => line.trim() !== DIVIDER.mark)
+    .join("\n")
+    .replace(/\s+$/, "");
+}
+
+function withDividerMark(description) {
+  const rest = withoutDividerMark(description);
+  return rest ? rest + "\n" + DIVIDER.mark : DIVIDER.mark;
+}
 
 // "agents" in the Calvin S figlet font.
 const BANNER = [
@@ -193,8 +273,12 @@ function rowModel(w, now) {
   const bucket = Math.floor(now / BUCKET);
   const levels = duty(history.get(w.id), ROW_CELLS * 2, bucket)
     .map((d) => (d > 0 ? Math.max(1, Math.round(d * 4)) : 0));
-  const progress = w.progress && num(w.progress.value) !== null
+  const reported = w.progress && num(w.progress.value) !== null
     ? Math.max(0, Math.min(1, w.progress.value)) : null;
+  const isCtx = reported !== null && w.progress.label === CTX.label;
+  // why エージェントが居るときだけ出す: Claude が終わっても進捗欄には最後の値が残る
+  const ctx = isCtx && agents.some((a) => a.status !== "ended") ? reported : null;
+  const progress = isCtx ? null : reported;
   const since = top ? num(top.sinceEpoch) ?? num(top.lastActivityAt) : null;
   const age = since !== null && now > 0 ? fmtAge(now - since) : "";
   const pr = w.pr && num(w.pr.number) !== null ? w.pr : null;
@@ -216,6 +300,9 @@ function rowModel(w, now) {
     meterOff: progress === null ? "" : "■".repeat(METER - Math.round(progress * METER)),
     meterText: progress === null ? "" : Math.round(progress * 100) + "%",
     status: progress === null && state !== "none" ? STATE[state].word + " " + age : "",
+    ctx,
+    description: typeof w.description === "string" ? w.description : "",
+    divider: hasDividerMark(w.description),
     busy: state === "working" || state === "needs_input" || (num(w.unread) || 0) > 0,
   };
 }
@@ -322,12 +409,12 @@ function header() {
         Text(() => data.clock()?.time ?? "").font(10).monospaced().color("secondary"),
         HStack({ spacing: 3 }, [
           Text(() => (snapshot().working ? spin() : "·")).font(10).monospaced()
-            .color(() => (snapshot().working ? STATE.working.color : "quaternary")),
+            .color(() => (snapshot().working ? STATE.working.color : "tertiary")),
           Text(() => snapshot().working + " run").font(10).monospaced().color("secondary"),
         ]),
         HStack({ spacing: 3 }, [
           Text("◆").font(10).monospaced()
-            .color(() => (snapshot().waiting ? STATE.needs_input.color : "quaternary")),
+            .color(() => (snapshot().waiting ? STATE.needs_input.color : "tertiary")),
           Text(() => snapshot().waiting + " input").font(10).monospaced()
             .color(() => (snapshot().waiting ? STATE.needs_input.color : "secondary")),
         ]),
@@ -336,11 +423,13 @@ function header() {
     VStack({ spacing: 0 }, [0, 1].map((line) =>
       graphLine(() => snapshot().top[line], line === 0 ? TOP_HEAT.slice(4) : TOP_HEAT.slice(0, 4)))),
     HStack({ spacing: 4 }, [
-      Text(Math.round((TOP_CELLS * 2 * BUCKET) / 60) + "m").font(9).monospaced().color("tertiary"),
-      Text(() => "busy workspaces, peak " + snapshot().peak).font(9).monospaced().color("tertiary")
+      Text(Math.round((TOP_CELLS * 2 * BUCKET) / 60) + "m").font(9).monospaced()
+        .color(DIM.color).opacity(DIM.opacity),
+      Text(() => "busy workspaces, peak " + snapshot().peak).font(9).monospaced()
+        .color(DIM.color).opacity(DIM.opacity)
         .lineLimit(1),
       Spacer({ minLength: 0 }),
-      Text("now").font(9).monospaced().color("tertiary"),
+      Text("now").font(9).monospaced().color(DIM.color).opacity(DIM.opacity),
     ]),
   ])
     .frame({ maxWidth: "infinity" });
@@ -348,7 +437,8 @@ function header() {
 
 function chip(label, active, onTap) {
   return Text(label).font(9).monospaced().weight("semibold")
-    .color(() => (active() ? "primary" : "tertiary"))
+    .color(DIM.color)
+    .opacity(() => (active() ? 1 : DIM.opacity))
     .paddingHorizontal(5).paddingVertical(1)
     .cornerRadius(4)
     .background(() => (active() ? "#7f7f7f33" : "clear"))
@@ -356,11 +446,64 @@ function chip(label, active, onTap) {
     .onTap(onTap);
 }
 
+// 名前の右に出すコンテキスト使用率。値が無い行では幅 0 で透明にする (条件付きで部品を出し分ける手段が無いため)
+function ctxDonut(r) {
+  const n = CTX.segments;
+  const value = () => r().ctx ?? 0;
+  const layers = [];
+  for (let i = 0; i < n; i += 1) {
+    layers.push(
+      VStack({ spacing: 0 }, [
+        Rectangle({ width: CTX.segmentWidth, height: CTX.thick })
+          .fill(() => (i < ctxFilled(value()) ? ctxColor(value()) : CTX.track)),
+        Spacer({ minLength: 0 }),
+      ]).frame({ width: CTX.size, height: CTX.size }).rotation((i * 360) / n)
+    );
+  }
+  layers.push(
+    // why 名前と違う色にする: 白だとワークスペース名の続きに見える
+    Text(() => (r().ctx === null ? "" : ctxTens(value())))
+      .font(CTX.digitFont).monospaced().weight(CTX.digitWeight).color(() => ctxBaseColor(value()))
+  );
+  return ZStack({}, layers)
+    .frame(() => ({ width: r().ctx === null ? 0 : CTX.size, height: CTX.size }))
+    .opacity(() => (r().ctx === null ? 0 : 1))
+    .layoutPriority(2);
+}
+
+// 行の下の区切り線。印の無い行では高さ 0 で透明にする
+// why 余白を図形ではなく包む VStack に付ける: 図形に padding を付けると描かれなくなる (cmux 0.65.2 で確認)
+function dividerLine(r) {
+  return VStack({ spacing: 0 }, [
+    RoundedRectangle({ height: DIVIDER.height, cornerRadius: DIVIDER.height / 2 })
+      .fill(DIVIDER.color)
+      .frame({ maxWidth: "infinity" }),
+  ])
+    .frame(() => ({ maxWidth: "infinity", height: r().divider ? DIVIDER.height : 0 }))
+    .opacity(() => (r().divider ? 1 : 0))
+    .paddingVertical(() => (r().divider ? 5 : 0))
+    .paddingHorizontal(6);
+}
+
+function toggleDivider(model) {
+  if (!model.divider) {
+    cmux("workspace.action", { workspace_id: model.id, action: "set_description", description: withDividerMark(model.description) });
+    return;
+  }
+  const rest = withoutDividerMark(model.description);
+  if (rest) cmux("workspace.action", { workspace_id: model.id, action: "set_description", description: rest });
+  else cmux("workspace.action", { workspace_id: model.id, action: "clear_description" });
+}
+
 function row(r) {
+  return VStack({ spacing: 0 }, [rowBody(r), dividerLine(r)]).frame({ maxWidth: "infinity" });
+}
+
+function rowBody(r) {
   const color = () => STATE[r().state].color;
   return HStack({ spacing: 6 }, [
     RoundedRectangle({ width: 3, height: 26, cornerRadius: 1.5 })
-      .fill(() => (r().selected ? r().tint ?? "accent" : r().tint ? r().tint + "55" : "clear")),
+      .fill(() => r().tint ?? (r().selected ? "accent" : "clear")),
     VStack({ spacing: 2 }, [
       HStack({ spacing: 5 }, [
         Text(() => r().glyph).font(11).monospaced().color(color)
@@ -369,10 +512,11 @@ function row(r) {
           .weight(() => (r().selected ? "semibold" : "regular"))
           .color(() => (r().state === "none" && !r().selected ? "secondary" : "primary"))
           .lineLimit(1).truncation("tail"),
+        ctxDonut(r),
         Text(() => r().count).font(9).monospaced().color(color),
         Spacer({ minLength: 0 }),
-        Text(() => (r().unread ? "●" + r().unread : "")).font(9).monospaced().color("blue"),
-        Text(() => r().prLabel).font(9).monospaced().color(() => r().prColor)
+        Text(() => (r().unread ? "●" + r().unread : "")).font(9).monospaced().color("blue").fixedSize(),
+        Text(() => r().prLabel).font(9).monospaced().color(() => r().prColor).fixedSize()
           .paddingHorizontal(2).cornerRadius(3).hoverBackground("#7f7f7f33")
           .onTap(() => { if (r().prURL) openURL(r().prURL); }),
       ]),
@@ -381,10 +525,11 @@ function row(r) {
         Spacer({ minLength: 0 }),
         HStack({ spacing: 0 }, [
           Text(() => r().meterOn).font(8).monospaced().color("accent"),
-          Text(() => r().meterOff).font(8).monospaced().color("quaternary"),
+          Text(() => r().meterOff).font(8).monospaced().color("tertiary"),
         ]),
         Text(() => r().meterText || r().status).font(9).monospaced()
-          .color(() => (r().meterText ? "secondary" : r().state === "needs_input" ? color() : "tertiary"))
+          .color(() => (r().meterText ? "secondary" : r().state === "needs_input" ? color() : DIM.color))
+          .opacity(() => (r().meterText || r().state === "needs_input" ? 1 : DIM.opacity))
           .lineLimit(1),
       ]).paddingLeading(15),
     ]).frame({ maxWidth: "infinity" }),
@@ -400,6 +545,8 @@ function row(r) {
         if (r().prURL) openURL(r().prURL);
       }),
       Button("Mark Read", () => cmux("workspace.action", { workspace_id: r().id, action: "mark_read" })),
+      Divider(),
+      Button(() => (r().divider ? "区切り線を消す" : "この下に区切り線を引く"), () => toggleDivider(r())),
     ]);
 }
 
@@ -411,12 +558,12 @@ sidebar(() =>
       chip("BUSY", busyOnly, () => setBusyOnly(true)),
       Spacer({ minLength: 0 }),
       Text(() => snapshot().busyCount + "/" + snapshot().rows.length + " busy")
-        .font(9).monospaced().color("tertiary"),
+        .font(9).monospaced().color(DIM.color).opacity(DIM.opacity),
     ]).paddingHorizontal(8),
     Divider(),
     Reorderable({ items: shown, key: (r) => r.id, onMove: move, spacing: 1 }, row),
     Text(() => (shown().length ? "" : busyOnly() ? "all quiet" : "no workspaces"))
-      .font(10).monospaced().color("tertiary").paddingHorizontal(8),
+      .font(10).monospaced().color(DIM.color).opacity(DIM.opacity).paddingHorizontal(8),
     Spacer(),
   ]).paddingHorizontal(4),
   { surface: "glass" }

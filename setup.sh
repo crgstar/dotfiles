@@ -794,6 +794,14 @@ target_hooks() {
             "$HOME/.claude/hooks/lib/bash-safety.sh"
   link_file "$DOTFILES_DIR/.claude/hooks/segment-allow.sh" \
             "$HOME/.claude/hooks/segment-allow.sh"
+  # segment-allow.sh が読む、確認なしで通す git の add / commit / push の許可の一覧
+  link_file "$DOTFILES_DIR/.claude/hooks/git-write-allow.list" \
+            "$HOME/.claude/hooks/git-write-allow.list"
+  # 公開リポに名前を出せない非公開リポの許可の一覧。gitignore 済みで、無い環境もある
+  if [ -f "$DOTFILES_DIR/.claude/hooks/git-write-allow.private.list" ]; then
+    link_file "$DOTFILES_DIR/.claude/hooks/git-write-allow.private.list" \
+              "$HOME/.claude/hooks/git-write-allow.private.list"
+  fi
   link_file "$DOTFILES_DIR/.claude/hooks/mcp-error-toolsearch.sh" \
             "$HOME/.claude/hooks/mcp-error-toolsearch.sh"
   link_file "$DOTFILES_DIR/.claude/hooks/escalate-unsafe-bash.sh" \

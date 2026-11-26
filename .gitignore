@@ -9,3 +9,4 @@ ghostty/config.merged
 .local/
 .worktrees/
 .claude/worktrees/
+.claude/hooks/git-write-allow.private.list

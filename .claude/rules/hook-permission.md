@@ -294,6 +294,147 @@ cmux は Claude の起動時に `--settings` で PermissionRequest hook `cmux ho
 PermissionRequest 側の `if: Bash(gh api *)` の登録は残している。静的 ask が無くなったので通常は発火しないが、
 base は routine も読むので、routine で確認が出る場面ではそちらが答える。
 
+### git の add / commit / push は許可の一覧で判定する (PreToolUse)
+
+自分のリポへの `git add` / `git commit` / `git push` は確認なしで通し、それ以外は確認に回す。リポごとに
+分けたいので静的ルールでは書けず (静的 ask は PreToolUse の allow より強く、PermissionRequest の allow は
+上記のとおり cmux の中でダイアログに負ける)、gh api と同じく静的 ask を外して `segment-allow.sh` の
+PreToolUse で判定する。外した静的 ask は `settings.local/common.json` の `Bash(git push *)` と
+`settings.local/work.json` の `Bash(git add *)` / `Bash(git commit *)`。強制 push の静的 deny
+(`Bash(git push --force *)` / `Bash(git push -f *)`) は base に残す。
+
+**許可の一覧** は `.claude/hooks/git-write-allow.list` (setup.sh が `~/.claude/hooks/` にリンクする)。
+公開リポに名前を出せない非公開リポは、同じ書式で `.claude/hooks/git-write-allow.private.list` に書く
+(gitignore 済み。あるときだけ setup.sh がリンクし、hook は両方を合わせて読む)。
+1 行に「リポの識別子 (host/owner/name)」と「通す操作」を書く。識別子は、その操作の行き先になるリモートの
+push URL から作る (`_gw_identity`。scp 形式・https・ssh:// を同じ識別子に直す)。行き先のリモートは git push と
+同じ順 (`branch.<名前>.pushRemote` → `remote.pushDefault` → `branch.<名前>.remote` → `origin`) で決め、URL は
+`git remote get-url --push --all` で取るので、pushurl と insteadOf / pushInsteadOf を反映した実際の行き先になる。
+add / commit も同じリモートでリポを見分ける。リポの場所は `-C <絶対パス>` があればそれ、無ければ hook 入力の
+`cwd`。リポを見分けるのは設定を読むコマンドだけで、index には触れない (core.fsmonitor は起動しない)。
+worktree はリモートの設定を本体と共有するので、worktree の中でも本体と同じ判定になる。
+
+allow を返す条件 (`is_allowed_git_write`。満たさなければ確認):
+
+- セグメントが `git [-C <絶対パス>] <add|commit|push> ...` の形 (`_gw_parse`)。`git -c ... push`・
+  `GIT_DIR=x git push`・`command git push`・`-C` の相対パス / `~` は通さない
+- それより前のセグメントに、行き先を変えうるものが無い (`GW_ENV_CHANGED`)。`cd`・`export`・変数の代入と、
+  読み取り (status / log / diff / show など) と add / commit / push 以外の git コマンド。**`cd` も
+  `git branch` も静的 allow にあり**、hook が調べられるのは実行前の cwd と設定なので、これが無いと
+  `cd /別のリポ && git push` や `git branch -u x/main && git push` が、調べた行き先 (許可済み) と
+  違う所へ通る
+- 操作ごとの引数の規則 (`_gw_args_ok`):
+  - add / push は受理するフラグを列挙し、知らないフラグは確認に回す。git は一意に決まる省略形を受け付ける
+    (`--forc` が `--force` になる) ので、危険なフラグを列挙して落とす方式は漏れる。add は `-f` / `--force`
+    (.gitignore 済みのファイルも加える) を受理しない。push は強制・削除・行き先の変更 (`--repo`)・値を取るフラグ
+    (`-o`) を受理せず、`+` で始まる refspec (強制) と `:` で始まる refspec (リモートのブランチの削除) も落とす
+  - commit だけは落とすフラグを列挙する (`--no-verify` とその省略形、`-n` を含む短縮形の連なり)。複数行の
+    メッセージの断片 (下記) がトークンに混じるので、受理する方を列挙すると箇条書きの `- 項目` が未知のフラグになる。
+    commit には行き先を変えるものも強制するものも無い
+- トークン化 (`tokenize_quoted`) と bash の読み方がずれる形を含まない (`_seg_misreadable`)。書き込みに限らず、
+  hook が自分で引数を読んで通す形すべてに当てる。
+  - 空の引数 (`''` / `""` だけの語)。tokenize_quoted は捨てるので、`git -C '' add log -f` が「`-C add` の `log`」と
+    ずれて読まれ、is_safe_git_c が通していた (git は `-C ''` を今のディレクトリとして add -f を実行する)。
+    git のセグメントすべてに当てる。gh api と sed には当てない (ずれても、hook がスクリプトや値と読んだ語を
+    bash がファイルや引数として渡すだけで、フラグには化けない)
+  - クォート外の `*` `?` `[`。bash がファイル名に展開するので、`git push origin ?-force` は `--force` という名前の
+    ファイルがあれば `--force` になり、フラグと refspec の検査を素通りする。展開で語が増えると後ろの引数もずれる
+    (`git -C a* log -f` は `a` と `add` というファイルがあれば `git -C a add log -f` になる)。形ごとに見方を変える:
+    - add / commit / push と `git -C`: どの glob でも確認に回す。`git add src/*.ts`・`git -C <パス> log -- src/*.ts`
+      も確認になる (後者は以前 allow)。`-C` の値の位置で語が増えると、後ろのサブコマンドがずれるため
+    - gh api・sed・git grep: 語の先頭の glob と、`-` で始まる語の中の glob だけ。先頭が普通の文字の語は展開しても
+      同じ先頭の語にしかならず (`gh api repos/o/r/issues?labels=bug`)、フラグに化けない。語が増えても、gh api は
+      引数が 1 つでないと実行前に止まり、sed と git grep は読むファイルが増えるだけ
+    - 静的 allow の写し (safe-prefix) の形: 見ない。静的 allow も展開前の文字列で照合するので、hook が見ても通る範囲は
+      変わらない (`git log -- src/*.ts` は通る)
+  - git のサブコマンドの位置の語に glob がある形 (`git p?sh`・`git -C a* log`)。展開した後に何のサブコマンドになるかを
+    判定できないので、pretool_decision では書き込みの語が現れたものと同じく ask にする (`_GIT_GLOB_SUB_RE`)。
+    値を取る git のオプション (`-C`・`-c` など) の次の語だけを値と見るので、`git --no-pager diff -- *.ts` の `*.ts` は
+    拾わない。語は ASCII の英数字と `_ . - * ? [ ]` だけでできたものに限る (heredoc の本文の `**git が…**` や
+    「git は?」を拾わないため。日本語を含む語は展開しても push などにならない)
+- 語頭の `#` を含まない (`has_unsafe_metachar`。git に限らず全セグメント)。split_segments と has_unsafe_metachar は
+  コメントを知らないので、`git commit -m x # '<改行>git push origin +main #'` はクォート内の改行に見えて 1 セグメントに
+  収まるが、bash はコメントを改行で閉じて 2 行目を実行する。語の途中の `#` (`%H#x`) はコメントにならないので通す。
+  行末のコメント (`git -C <パス> status # 確認`) も allow でなくなり、通常の判定に回る
+- 改行を含むのは commit だけ認める (複数行の `-m '...'`)。`tokenize_quoted` は改行を含むトークンを複数行に
+  分けて出すので、`commit` までの先頭部分がクォートを含まない素の語の並びであることを生の文字列で確かめる。
+  断片が現れるのは commit の後ろだけになり、断片をフラグと見誤っても確認に倒れる側にしか動かない
+- push に行き先を書くなら、登録済みのリモート名 (`git push origin main`)。URL・パス・未登録の名前は確認に回す。
+  行き先の URL だけでは送る中身がどのリポのものかを確かめられず、会社のリポの中で `git push <一覧のリポの URL> HEAD`
+  とすると、会社のコミットが一覧のリポへ確認なしで送られる。登録済みのリモートに限れば行き先はそのリポの設定に従う
+  (会社のリポにユーザ自身が個人のリポを登録してあれば、そこへの push は通る)
+- 行き先の push URL がすべて、一覧でその操作を許されたリポのもの
+
+それ以外で **git の add / commit / push が語として現れたら ask** (`_GIT_WRITE_MENTION_RE`)。gh api と同じく
+`_normalize_for_mention` を通して見るので、`git -C <パス> push`・`bash -c 'git push'`・`jj git push`・
+`g\it push`・大文字の `GIT push` も拾う。語の並びは「`git` の後にオプション (と値) が並んでから
+add / commit / push」で、`git log --grep push` は log が先に来るので当たらない。`git -C "/a b" push` は
+正規化でクォートが消えてパスが 2 語に割れるので、`git -C` の後の同じセグメント内に語として来る形も拾う。
+決まった形以外で語が現れるセグメントは、safe-prefix に当たっても evaluate_command で unsafe にする
+(`echo git push` も通さない)。ただし `git [-C <パス>] <書き込み以外のサブコマンド>` と読めるセグメントは
+落とさず is_safe_git_c 等に任せる (`git -C <パス> worktree add ...` の add は worktree の引数)。
+誤検知 (grep のパターン・文書に書いただけ) は確認に倒れる側で、2026-11 に mirugit の直近 30 日の Bash 3928 件を
+この節を足す前後の hook に流すと、書き込みでないのに確認になるのは 7 件、以前 allow だったものが確認に変わるのは 0 件だった。
+同じ集計で git の書き込み 93 件のうち 28 件が確認なしで通り、65 件は確認に残った (下記のヒアドキュメントのほか、
+許可リストに無いコマンド・変数の代入との連結が多い)。
+
+**送り先の登録を書き換える操作は、どの形でも ask** (`_is_git_dest_change`)。push は登録済みのリモートの URL で
+判定するので、先に登録を書き換えられると、別の呼び出しの push が書き換えた先へ確認なしで送られる
+(`git remote add x <一覧のリポ>` の後に `git push x`。1 つのコマンドの中なら `GW_ENV_CHANGED` で止まるが、
+呼び出しをまたぐと見えない)。対象は次のとおりで、pretool_decision が正規化した文字列で見て ask にし、
+is_safe_segment も生のセグメントで unsafe にする (PermissionRequest 側と、静的 allow が広く戻ったときの備え)。
+
+- `git remote` の add / set-url / rename / remove / rm。**`git remote -v add` も add として動く** (実測) ので、
+  remote とサブコマンドの間のオプションを読み飛ばす
+- `git config` のうち、行き先を決めるキー (`remote.*`・`url.*` の insteadOf / pushInsteadOf・`branch.*` の
+  remote / pushRemote・`include.*` / `includeIf.*` で読み込む別ファイル) と、セクション丸ごとの変更・エディタ
+  (`--rename-section` / `--remove-section` / `-e` と新しい書き方の同名サブコマンド)。キーの大小文字は git が
+  区別しないので両方拾う。キーを読むだけ (`git config --get remote.origin.url`) でも確認になるので、行き先は
+  `git remote -v` / `get-url` で読む
+
+あわせて静的 allow を **`Bash(git remote *)` から読み取りの形 (`git remote` / `git remote -v` / `get-url *` /
+`show *`) に絞った**。`git remote -v *` にしないのは上の `git remote -v add` が通るため。`is_safe_git_c` の
+remote も同じ範囲に絞った (静的 allow の写しである safe-prefix に `git remote *` があると、
+`git -C <パス> remote add` を hook 自身が通していた)。
+
+以前の静的 ask より弱くならない理由: 以前の確認ダイアログにも、リモート名の裏の URL は出なかった
+(`git push origin HEAD` としか出ない) ので、登録が書き換わった後の push は人も見抜けなかった。以前の確認が
+実際に防げていたのは URL がコマンドに見える形で、それは上の「登録済みのリモート名」の条件で確認に回る。
+
+- **コミットメッセージをヒアドキュメント (`-m "$(cat <<'EOF' ...)"`) で渡す形は通らない。** ダブルクォート内の
+  `$(` は `has_unsafe_metachar` が unsafe にする (ヒアドキュメントを読み分ける方式は上記の gh api の節のとおり
+  2 度失敗している)。2026-11 に mirugit の直近 30 日のコミット 61 件を数えると、`$(` を使う形が 36 件、
+  複数行の `-m '...'` が 8 件、1 行の `-m` が 12 件、`-F <ファイル>` が 5 件だった。一覧に載せたリポでも、
+  `$(` の形は確認になる
+- **静的 ask の歯止めは無い。** hook が異常終了すると判定が無かったことになり、auto mode では分類器に回る
+  (gh api と同じ受け入れ)。とくに **bash 3.2 は `"$t。"` のように変数の直後に全角文字を置くと、全角文字の
+  バイトまで変数名に読んで unbound variable で落ちる** (`set -u`)。理由文で変数の後に日本語を続けるときは
+  `${t}` と波かっこで囲む。なお bash 3.2 は self-test のように 1 プロセスで数百回判定すると途中でメモリを壊し、
+  判定を誤ったり異常終了したりする (この節を足す前から。コードを変えるとメモリの並びが変わり、壊れる位置も動く)。
+  そのため 3.2 の確認は self-test ではなく、1 件ずつ別のプロセスで hook を呼んで bash 5 と比べる。1 回の呼び出しで
+  1 コマンドを判定する実際の使い方では、bash 5 と同じ判定になることを、mirugit の直近 30 日のうち判定が pass 以外に
+  なるもの全部と、レビューで挙がった形で確かめた
+- **home でも、一覧に無いリポの add / commit は確認になる。** hook の登録が `common.json` にあるため。
+  以前の home は add / commit に静的 ask が無かった
+- 限界: git の alias (`git p` を push にしたもの)・`make` や `npm run` の中で走る push・スクリプトファイルの中の
+  push は拾えない (静的 ask も同じく拾えなかった)。`jj git push` は一覧に載ったリポでも常に確認になる
+- 限界: hook から見えない登録の書き換えは止められず、その後の push は通る。Edit / Write ツールでの `.git/config`・
+  `~/.gitconfig` の直接編集 (Claude Code の保護パスで、default モードは確認・auto モードは分類器の判断)、
+  スクリプトの中の `git remote add` など。URL を変えずに実行時の動きを変える設定 (`core.sshCommand`・
+  `credential.helper`・git の hook) も対象外。どれも以前の確認ダイアログからは見抜けなかった
+- 限界: 送る中身そのものは見ていない。一覧のリポに別のリポのファイルを写してコミットすれば、そのまま push まで通る
+- 限界: git のオプションの値に空白があると、語の並びとして読めない (`git --git-dir "/a b/.git" push`・
+  `git -c 'a.b=c d' push`)。git のサブコマンドの実体を直接呼ぶ形 (`/usr/libexec/git-core/git-push`) も拾えない。
+  サブコマンドの位置の glob に日本語などの非 ASCII の文字を混ぜた形 (`git [pé]ush`) も拾わない。
+  どれも ask にならず、通常の判定 (auto mode では分類器) に回る。以前の静的 ask も当たらなかった形
+- 識別子にする URL は、英数字と `. _ ~ : / @ -` だけでできていて、`@` が 1 つまで、`::` を含まず、方式が
+  ssh:// / git:// / http:// / https:// か scp 形式 (`git@host:owner/name`) のもの (`_gw_identity`)。それ以外は確認に回す。
+  hook の切り出しと git の読み方がずれる URL では、一覧のリポに見えても git は別のホストへ繋ぐ (どれも実測):
+  `https://evil.example?@github.com/me/mine` (`?` でホストが閉じる)・`ssh://evil.example%2f@github.com/me/mine`
+  (ssh:// と git:// は `%xx` を戻してからホストを切り出す)・`x@[evil.example]@github.com:me/mine` (`[...]` をホストと
+  して扱う)。除く文字を並べると漏れが残るので、使える文字の側を書いている。ほかの方式 (`foo://`・`git+ssh://`) と
+  `<方式>::<アドレス>` は補助プログラム (`git-remote-<方式>`) が行き先を決めるので識別子にしない
+
 ### 同じ hook を複数の `if` で登録する
 
 `if` は 1 handler に 1 ルールしか書けないので、`segment-allow.sh` は
@@ -305,6 +446,7 @@ base は routine も読むので、routine で確認が出る場面ではそち�
 - 新たに `gh api ... | <cmd> ...` を素通ししたい → `Bash(<cmd> *)` を allow に追加 → `./setup.sh <env>` で prefix 再生成
 - `git -C` で新たなサブコマンドを通したい → `is_safe_git_c` のホワイトリストに追加 (静的 allow ではなく hook 側)
 - `git grep` で新たなフラグを通したい → `is_safe_git_grep` のホワイトリストに追加。値を取るフラグを足すときは arity の解釈が要る点に注意 (現状は値を取らないフラグだけで閉じている)
+- git の add / commit / push を確認なしで通すリポを足す・外す → `.claude/hooks/git-write-allow.list` を書き換える。名前を公開できない非公開リポは `.claude/hooks/git-write-allow.private.list` に書く (リンク済みなら `./setup.sh` は要らない。非公開の一覧を初めて作ったときは要る)。`is_safe_git_c` のサブコマンド集合に add / commit / push を足さないこと (リポを見分けずに通ってしまう)
 - `is_safe_git_c` のサブコマンド集合に `grep` を足さないこと。あちらは「サブコマンドより後ろのオプションは検査しない」方針なので、足すと `git -C <path> grep -O'任意コマンド'` が素通りする
 - hook ロジック側の self-test: `bash .claude/hooks/segment-allow.sh --self-test`
 - 派生規則側の self-test: `./setup.sh --self-test` (設定は書き換えない)。hook 側の self-test は SAFE_PREFIXES を自前で手書きしており実際の派生結果を見ないので、この 2 本は別物として両方回す。片方だけだと「hook だけが静的 allow より狭い」状態が緑で通る

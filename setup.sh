@@ -17,7 +17,7 @@ TARGETS=(
   "keybindings:Claude Code の keybindings.json を ~/.claude へ"
   "skills:スキル・サブエージェント定義・出力スタイルのリンク (第三者リポの clone を含む)"
   "hooks:permission 系 hook スクリプトのリンク"
-  "statusline:statusLine ラッパ・ccstatusline の表示設定・RunCat Neo 用スナップショット生成・キャッシュ寿命ゲージのリンク"
+  "statusline:statusLine ラッパ・ccstatusline の表示設定・キャッシュ寿命ゲージのリンク"
   "reflect:reflect 無人実行 (SessionEnd hook + launchd 夜間ドライバ)"
   "cmux-pill:cmux のサイドバーピル塗り替え常駐 (launchd)"
   "cmux-sidebars:cmux の自作サイドバー (cmux/sidebars/my-btop.js) を ~/.config/cmux/sidebars へ"
@@ -838,8 +838,6 @@ target_statusline() {
   #      操作していなくても差分が出る
   link_file "$DOTFILES_DIR/.claude/statusline/ccstatusline-settings.json" \
     "$HOME/.config/ccstatusline/settings.json"
-  link_file "$DOTFILES_DIR/.claude/statusline/runcat-statusline.py" \
-    "$HOME/.claude/runcat-statusline.py"
   link_file "$DOTFILES_DIR/.claude/statusline/cache-gauge.sh" \
     "$HOME/.claude/cache-gauge.sh"
 }

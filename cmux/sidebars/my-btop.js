@@ -22,6 +22,11 @@
 //   - 名前の右にコンテキスト使用率のドーナツを出す。値は進捗欄のうち label が "ctx" のもの
 //     (Claude Code のステータスラインから cmux set-progress で送る)。進捗のメーターには出さない
 //   - 右クリックで行の下に区切り線を引く / 消す。位置はワークスペースの説明欄に印を書いて残す
+//   - グラフの横軸を 60m・30m・10m・2m・now の 4 区間に分け、各区間を同じ幅に描く (古い側ほど縮めて
+//     直近 1 時間を収める)。1 列の時間は区間ごとに違うので、下の元の説明の
+//     "over the last few minutes" と "One graph column is BUCKET seconds" は当てはまらない。
+//     上部グラフの注記の行に目盛りの数字を出し、行の高さは変えない
+//     ("busy workspaces, peak N" は入りきらないので "peak N" に縮める)
 //   - PR 番号と未読数を折り返さない
 //
 // 以下は元のテンプレートの説明:
@@ -37,10 +42,19 @@
 // when the sidebar loads. Sessions that are already working backfill from
 // their start time. One graph column is BUCKET seconds.
 
-const BUCKET = 15; // seconds per graph column (two columns per braille cell)
-const ROW_CELLS = 12; // per-workspace sparkline: 24 columns = 6 minutes
-const TOP_CELLS = 24; // header graph: 48 columns = 12 minutes
-const KEEP = TOP_CELLS * 2; // buckets of history kept per workspace
+// 横軸: 古い側ほど縮めて直近 1 時間を描く。区間の始まり (何秒前) を古い順に並べ、
+// 最後の区間は now まで。どの区間も同じ列数に割るので、区間ごとに 1 列の時間が違う
+const AXIS = [
+  { from: 3600, label: "60m" },
+  { from: 1800, label: "30m" },
+  { from: 600, label: "10m" },
+  { from: 120, label: "2m" },
+];
+// why 10 秒: 各区間を列数で割った時間がどれもこの整数倍になる長さ (15 秒だと 30m→10m の 1 列 200 秒が割り切れない)
+const BUCKET = 10; // seconds per history bucket
+const ROW_CELLS = 12; // per-workspace sparkline: 24 columns (two per braille cell)
+const TOP_CELLS = 24; // header graph: 48 columns
+const KEEP = AXIS[0].from / BUCKET; // buckets of history kept per workspace
 const METER = 6; // progress meter cells
 const MAX_ROWS = 40;
 
@@ -237,12 +251,34 @@ function sample(workspaces, now, liveIds = new Set(workspaces.map((w) => w.id)))
   }
 }
 
-// Share of each bucket an agent was working, newest last.
-function duty(h, count, bucket) {
+// 各列が何個のバケットをまとめるか (古い順)。AXIS の区間を同じ列数ずつに割る
+function columnSpans(columns) {
+  const per = columns / AXIS.length;
+  return AXIS.flatMap((seg, i) => {
+    const to = i + 1 < AXIS.length ? AXIS[i + 1].from : 0;
+    return new Array(per).fill((seg.from - to) / per / BUCKET);
+  });
+}
+const ROW_SPANS = columnSpans(ROW_CELLS * 2);
+const TOP_SPANS = columnSpans(TOP_CELLS * 2);
+
+// 列ごとの、エージェントが作業していた割合 (新しい列が最後)。列に入るバケットごとの割合を
+// 平均する。サンプルの無いバケットは 0 として数える。
+// why サンプル数で合算しない: backfill で埋めたバケットはサンプル 1 件、毎秒取るバケットは約 10 件。
+//      合算すると、さかのぼって埋めた時間の重みが 1/10 になる
+// why 無いバケットを 0 にする: 無いのは、作業を始める前 (backfill は始めた時刻から埋める) や、
+//      BUSY 表示で隠れていた間 (隠れるのは作業していないワークスペース)。平均から除くと、
+//      列の一部しか作業していなくても満杯に描く
+function duty(h, spans, bucket) {
   const out = [];
-  for (let b = bucket - count + 1; b <= bucket; b += 1) {
-    const s = h && h.get(b);
-    out.push(s && s.n ? s.busy / s.n : 0);
+  let b = bucket - spans.reduce((sum, s) => sum + s, 0) + 1;
+  for (const span of spans) {
+    let total = 0;
+    for (const end = b + span; b < end; b += 1) {
+      const s = h && h.get(b);
+      if (s && s.n) total += s.busy / s.n;
+    }
+    out.push(total / span);
   }
   return out;
 }
@@ -271,7 +307,7 @@ function rowModel(w, now) {
   const top = lead(agents);
   const state = top && STATE[top.status] ? top.status : "none";
   const bucket = Math.floor(now / BUCKET);
-  const levels = duty(history.get(w.id), ROW_CELLS * 2, bucket)
+  const levels = duty(history.get(w.id), ROW_SPANS, bucket)
     .map((d) => (d > 0 ? Math.max(1, Math.round(d * 4)) : 0));
   const reported = w.progress && num(w.progress.value) !== null
     ? Math.max(0, Math.min(1, w.progress.value)) : null;
@@ -351,11 +387,11 @@ const snapshot = computed(() => {
   }
   const rows = workspaces.map((w) => rowModel(w, now));
 
-  // Header graph: how many workspaces were busy, per bucket.
+  // Header graph: how many workspaces were busy, per column.
   const bucket = Math.floor(now / BUCKET);
-  const sums = new Array(TOP_CELLS * 2).fill(0);
+  const sums = new Array(TOP_SPANS.length).fill(0);
   for (const h of history.values()) {
-    duty(h, TOP_CELLS * 2, bucket).forEach((d, i) => { sums[i] += d; });
+    duty(h, TOP_SPANS, bucket).forEach((d, i) => { sums[i] += d; });
   }
   const peak = Math.max(...sums);
   const scale = Math.max(4, Math.ceil(peak));
@@ -422,17 +458,33 @@ function header() {
     ]),
     VStack({ spacing: 0 }, [0, 1].map((line) =>
       graphLine(() => snapshot().top[line], line === 0 ? TOP_HEAT.slice(4) : TOP_HEAT.slice(0, 4)))),
-    HStack({ spacing: 4 }, [
-      Text(Math.round((TOP_CELLS * 2 * BUCKET) / 60) + "m").font(9).monospaced()
-        .color(DIM.color).opacity(DIM.opacity),
-      Text(() => "busy workspaces, peak " + snapshot().peak).font(9).monospaced()
+    HStack({ spacing: 0 }, [
+      axisLabels(),
+      Spacer({ minLength: 4 }),
+      Text(() => "peak " + snapshot().peak).font(9).monospaced()
         .color(DIM.color).opacity(DIM.opacity)
         .lineLimit(1),
-      Spacer({ minLength: 0 }),
-      Text("now").font(9).monospaced().color(DIM.color).opacity(DIM.opacity),
     ]),
   ])
     .frame({ maxWidth: "infinity" });
+}
+
+// 上部グラフの目盛り。グラフと同じ文字数の見えない点字を下敷きにして、5 つの数字を同じ幅の枠に入れ、
+// 下敷きの幅に等間隔で並べる (両端の数字はグラフの両端にそろう)。
+// why 数字を区切りの位置に寄せない: 目は数字の中心を目盛りの位置として読む。区間の左端にそろえると、
+//      短い「2m」と右端の「now」の間だけが詰まり、区間の幅が等しく見えない。等間隔に並べると、
+//      真ん中の「10m」は区切りにちょうど重なり、「30m」と「2m」は区切りから少しずれる
+// why 点字で幅を取る: 点字は数字と別のフォントで描かれ 1 文字の幅が違うので、数値で幅を合わせるとずれる
+// why 下敷きの高さを 0 に: 下敷きは 10pt、数字は 9pt。下敷きの行の高さが効くと、注記の行が高くなる
+function axisLabels() {
+  const label = (text) => Text(text).font(9).monospaced().color(DIM.color).opacity(DIM.opacity);
+  const names = [...AXIS.map((seg) => seg.label), "now"];
+  const slotWidth = Math.max(...names.map((name) => name.length));
+  const slot = (name) => ZStack({}, [label(" ".repeat(slotWidth)).opacity(0), label(name)]);
+  const ruler = Text(BLANK.repeat(TOP_CELLS)).font(10).monospaced().opacity(0).frame({ height: 0 });
+  const row = HStack({ spacing: 0 }, names.flatMap((name, i) =>
+    (i ? [Spacer({ minLength: 0 }), slot(name)] : [slot(name)])));
+  return ZStack({ alignment: "leading" }, [ruler, row]).fixedSize();
 }
 
 function chip(label, active, onTap) {

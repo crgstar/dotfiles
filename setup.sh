@@ -470,7 +470,7 @@ target_claude_settings() {
         # why: marketplace 名と plugin 名は marketplace.json から読む。ここに写すと、
         #      dotfiles 外で mod を足したり改名したりしたとき黙って有効化から漏れる
         jq --arg path "$mods_dir" '.name as $m | {
-          extraKnownMarketplaces: {($m): {source: {source: "directory", path: $path}}},
+          extraKnownMarketplaces: {($m): {source: {source: "directory", path: $path}, autoUpdate: true}},
           enabledPlugins: ([.plugins[]?.name | {("\(.)@\($m)"): true}] | add // {})
         }' "$mods_dir/.claude-plugin/marketplace.json" > "$mods_tmp"
         merge_inputs+=("$mods_tmp")

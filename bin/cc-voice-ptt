@@ -1,0 +1,767 @@
+#!/bin/bash
+# Karabiner の Space 長押しから呼ばれ、cmux で最後にフォーカスしていた Claude Code ペインの
+# 音声入力を、cmux を前面に出さずに行う。
+#   start: 長押しと判定された時。録音キーを送り続けて hold モードの押しっぱなしを再現し、
+#          離した後に文字起こしの確定を待って Enter で送信する
+#   stop : キーを離した時。送り続けている worker に止まるよう伝えるだけ
+# Claude Code はキーが 200ms 途切れると録音を止める。hold モードは入力欄に書きかけがあっても録音でき、
+# 文字起こしはその後ろに入る。
+# 前提: Claude Code の voice が mode "hold" + autoSubmit false、keybindings.json の Chat で $PTT_KEY に voice:pushToTalk
+# why: autoSubmit を使わず自前で Enter を押すのは、送り続けるキーが途切れて録音が途中で止まったときに、
+#      そこまでの文字起こしだけが送信されるのを防ぐため。Space を本当に離したかはこのスクリプトしか知らない。
+# why: Karabiner は shell_command の実行中に次の shell_command が来ると前者を強制終了するので、
+#      録音の処理は切り離した worker に任せて即座に戻る。
+set -u
+
+export PATH="/Applications/cmux.app/Contents/Resources/bin:$HOME/.nix-profile/bin:/usr/bin:/bin"
+STATE_DIR="$HOME/.local/state/cc-voice-ptt"
+ARMED="$STATE_DIR/armed" # 中身は押下ごとの token。worker はこれが自分の token の間だけ送り続ける
+LOG="$STATE_DIR/log"
+HUD_PID="$STATE_DIR/hud.pid"
+PTT_KEY="ctrl+q"
+TAP_REC_MARK="REC · tap to send"
+REPEAT_INTERVAL=0.05
+# 離したのに armed が残った (key up の取りこぼし) ときに録音が続くのを防ぐ上限。Claude Code 自身の上限 (10 分) に合わせる。
+# 上限で止めたときはまだ押されているので、言い終わっていない文を送らないよう Enter を押さない
+MAX_SECONDS=600
+SETTLE_POLLS=100 # 離した後、文字起こしの確定を待って画面を見る回数の上限 (1 回 0.2 秒ほど)
+# 同じ様子がこの回数続いたら確定とみなす (0.8 秒ほど)。
+# why: 音量メーターが消えた後も確定前の文字起こしが 0.4 秒ほど伸び続け、その間の画面に目印がない
+#      (書きかけがあると cmux も draft のまま)。早く Enter を押すと末尾が欠けて送信される
+SETTLE_SAME=4
+LIVE_CHARS=60 # 録音中の表示に添える入力欄の文字数の上限 (末尾から)
+SOUND_VOLUME=0.5 # 効果音の音量 (afplay の -v。1 で元の大きさ)
+SENT_VOLUME=0.25 # 送信できたときの Glass。いちばん多く鳴り、音も高く目立つので、ほかより小さくする
+
+# --- 判断 (副作用なし) ---
+
+# stdin の画面テキストから入力欄 (罫線の直下の ❯ 行から、下の ─ 罫線の手前まで) を返す。入力欄が見えなければ空。
+# 録音中の音量メーター (▁〜█) と行末の空白は取り除く。
+# why: Claude Code は ❯ の後ろにノーブレークスペース (U+00A0) を置くので、通常の空白にそろえてから扱う
+input_text() {
+  perl -CSD -pe 's/\x{A0}/ /g' | awk '
+    { line[NR] = $0 }
+    # 入力欄の ❯ は直上が罫線。選択肢ダイアログの「❯ 1. ...」や会話本文の過去の発言は入力欄とみなさない
+    /^❯/ && NR > 1 && line[NR - 1] ~ /^─/ { p = NR }
+    END {
+      if (!p) exit
+      for (i = p; i <= NR; i++) {
+        if (i > p && line[i] ~ /^─/) break
+        s = line[i]
+        sub(/(▁|▂|▃|▄|▅|▆|▇|█) *$/, "", s)
+        sub(/ +$/, "", s)
+        printf "%s%s", (i > p ? "\n" : ""), s
+      }
+    }'
+}
+
+# stdin の画面テキストから音声入力の状態を返す
+#   listening : 録音中 (入力欄の上の行に「listening…」、または入力欄に音量メーター)
+#   processing: 録音を止めて文字起こしを確定している
+#   idle      : どちらでもない
+# 状態の表示は入力欄の直上の行に出るので、会話本文の同じ文字列で誤判定しないよう直上 3 行だけを見る
+voice_state() {
+  awk '
+    { line[NR] = $0 }
+    # 入力欄の ❯ は直上が罫線。選択肢ダイアログの「❯ 1. ...」や会話本文の過去の発言は入力欄とみなさない
+    /^❯/ && NR > 1 && line[NR - 1] ~ /^─/ { p = NR }
+    END {
+      if (!p) { print "idle"; exit }
+      for (i = p - 3; i < p; i++) {
+        if (i < 1) continue
+        if (index(line[i], "processing…")) { print "processing"; exit }
+        if (index(line[i], "listening…")) { print "listening"; exit }
+      }
+      for (i = p; i <= NR; i++) {
+        if (i > p && line[i] ~ /^─/) break
+        if (line[i] ~ /(▁|▂|▃|▄|▅|▆|▇|█) *$/) { print "listening"; exit }
+      }
+      print "idle"
+    }'
+}
+
+# stdin の画面テキストで、入力欄の直上 3 行に tap モードの録音表示があれば真。
+# 会話本文に同じ文字列が出ても誤判定しないよう、入力欄の直上だけを見る。
+screen_is_tap_recording() {
+  awk -v mark="$TAP_REC_MARK" '
+    { line[NR] = $0 }
+    # 入力欄の ❯ は直上が罫線。選択肢ダイアログの「❯ 1. ...」や会話本文の過去の発言は入力欄とみなさない
+    /^❯/ && NR > 1 && line[NR - 1] ~ /^─/ { p = NR }
+    END {
+      if (!p) exit 1
+      for (i = p - 3; i < p; i++) if (i > 0 && index(line[i], mark)) exit 0
+      exit 1
+    }'
+}
+
+# stdin の `cmux current --json` から録音の宛先 (panel_id) を決める。$1 workspace  $2 フォーカス中の panel_id
+# フォーカス中のペインに終了していない Claude セッションがあればそのペイン、なければ同じワークスペースで
+# Claude セッションが動いている唯一のペイン。決められなければ none (1 つもない) / many (複数ある) を返す
+# why: 同じワークスペースに開いたカスタムサイドバー等のパネルをクリックするとそこがフォーカスになるが、
+#      パネルで Claude Code が動くことはないので、隣のターミナルの Claude Code に送る
+resolve_target() {
+  jq -r --arg ws "$1" --arg sid "$2" '
+    [.items[] | select(any(.agents[]?; .kind == "claude" and .state != "ended"))
+      | .projections[]? | select(.workspace_id == $ws) | .panel_id] | unique
+    | if any(.[]; . == $sid) then $sid
+      elif length == 1 then .[0]
+      elif length == 0 then "none"
+      else "many" end'
+}
+
+# stdin の `cmux current --json` から、panel_id が $1 のペインのサイドバー表示名を返す (なければ空)
+pane_label() {
+  jq -r --arg sid "$1" 'first(.items[] | select(any(.projections[]?; .panel_id == $sid)) | .label // empty) // ""'
+}
+
+# stdin の `cmux current --json` から、panel_id が $1 のペインの Claude セッションの状態 (idle / working 等) を返す
+pane_state() {
+  jq -r --arg sid "$1" 'first(.items[] | select(any(.projections[]?; .panel_id == $sid))
+    | .agents[]? | select(.kind == "claude" and .state != "ended") | .state) // ""'
+}
+
+# 入力欄 ($1 は input_text の結果) が空なら真。
+# 空の入力欄に薄く出るヒント (Try "...") も画面上は文字なので、空として扱う
+input_is_empty() {
+  case "$1" in "❯" | '❯ Try "'*) return 0 ;; *) return 1 ;; esac
+}
+
+# 入力欄 ($1 は input_text の結果) を、録音中の表示に添える 1 行にする。空 (案内文だけ) なら何も出さない。
+# 折り返された行はつなぎ、英数字どうしの境目にだけ空白を入れる。長ければ末尾 $LIVE_CHARS 文字の前に … を付ける
+live_line() {
+  input_is_empty "$1" && return 0
+  case "$1" in '❯ Press up to edit queued messages'*) return 0 ;; esac
+  printf '%s' "$1" | N=$LIVE_CHARS perl -CSD -Mutf8 -0777 -ne '
+    s/^❯\s?//; s/(?<=[!-~])\n\s*(?=[!-~])/ /g; s/\n\s*//g; s/^\s+|\s+$//g;
+    $_ = "…" . substr($_, -$ENV{N}) if length > $ENV{N}; print'
+}
+
+# 録音前の入力欄 $1 と今の入力欄 $2 を比べ、文字起こしで文字が足されていれば真 (Enter を押してよい)
+has_new_text() {
+  case "$2" in ❯*) ;; *) return 1 ;; esac # 入力欄が見えない (確認ダイアログ等) ときは押さない
+  input_is_empty "$2" && return 1
+  [ "$2" != "$1" ]
+}
+
+# 離した後の様子から、次にすることを返す
+#   wait       : まだ録音中か、文字起こしを確定している
+#   blocked    : 入力欄が見えない (確認ダイアログ等)。Enter を押すとダイアログに答えてしまう
+#   unconfirmed: 文字は増えたが確定していない (確定前の途中経過か、案内文が変わっただけ)
+#   enter      : 確定した文字が足された。Enter で送信してよい
+#   nothing    : 足された文字はない
+# $1 voice_state  $2 cmux から見た入力欄の状態 (empty / draft / dialog 等)  $3 録音前の入力欄  $4 今の入力欄
+# cmux は薄い文字 (案内文 Try "..." / Press up to ... と確定前の文字起こし) を empty、確定した文字を draft と返す。
+# why: 入力欄が空で送信待ちの発言があるとき、Enter は「送信待ちを今すぐ送る」になるので、draft のときだけ押す
+next_step() {
+  local voice=$1 box=$2 before=$3 now=$4
+  [ "$voice" = idle ] || { echo wait; return; }
+  if [ "$box" = dialog ] || [ -z "$now" ]; then echo blocked; return; fi
+  if has_new_text "$before" "$now"; then
+    if [ "$box" = draft ]; then echo enter; else echo unconfirmed; fi
+    return
+  fi
+  echo nothing
+}
+
+# Enter を押した後に送信できたなら真
+#   $1 録音前のセッションの状態  $2 今の状態  $3 cmux から見た入力欄の状態
+# 作業中のセッションは状態が変わらないので、入力欄が空に戻ったかでも見る
+is_submitted() {
+  [ "$1" != working ] && [ "$2" = working ] && return 0
+  [ "$3" = empty ]
+}
+
+# Enter を押す直前の入力欄の状態 ($1。cmux から見た empty / draft / dialog 等) から、することを返す
+#   enter  : 確定した文字が残っている
+#   merged : 入力欄が空。同じペインの別の押下の worker が、今回の分も含めて先に送った
+#   blocked: 入力欄が見えない (確認ダイアログ等)
+enter_action() {
+  case "$1" in draft) echo enter ;; empty) echo merged ;; *) echo blocked ;; esac
+}
+
+# --- 副作用 ---
+
+log() { printf '%s [%s] %s\n' "$(date '+%F %T')" "$$" "$*" >>"$LOG"; }
+# ペイン $1 に Enter を押すのを 1 つの worker ずつにする鍵。mkdir は原子的なので鍵に使う。
+# 持ち主が落ちて残った鍵は 15 秒待って引き継ぐ。
+# why: 持ち主は Enter の後、送信を見届けるまで 15 回 (0.2 秒 + cmux 2 回) 鍵を持つので、それより長く待つ
+lock_enter() {
+  local dir="$STATE_DIR/enter.$1.lock" i
+  for i in $(seq 1 150); do
+    mkdir "$dir" 2>/dev/null && return 0
+    nap 0.1
+  done
+  log "start: taking over a stale Enter lock on $1"
+}
+unlock_enter() { rmdir "$STATE_DIR/enter.$1.lock" 2>/dev/null; }
+# epoch ミリ秒。秒単位だと、前の押下の Enter と今回の録音開始が同じ秒に入ったときに前後を取り違える
+now_ms() { perl -MTime::HiRes=time -e 'printf "%d", time * 1000'; }
+# ペイン $1 で Enter を押した時刻 (epoch ミリ秒) を残す。後から確定を見届けた別の押下の worker が、
+# 入力欄が空なのを「聞き取れなかった」ではなく「先に送られた」と判断するため
+mark_entered() { now_ms >"$STATE_DIR/entered.$1"; }
+# ペイン $1 で、epoch ミリ秒 $2 以降に Enter が押されていれば真
+entered_since() {
+  local t
+  t=$(cat "$STATE_DIR/entered.$1" 2>/dev/null) || return 1
+  [ "$t" -ge "$2" ]
+}
+# 次の押下 (armed が自分の token $1 以外) が終わるまで待つ。armed が残り続けたら上限で諦めて偽を返す
+wait_newer_press() {
+  local until=$((SECONDS + MAX_SECONDS + 30))
+  while newer_press "$1"; do
+    [ "$SECONDS" -lt "$until" ] || return 1
+    nap 0.2
+  done
+}
+# $1 の効果音を鳴らす。$2 (任意) は音量で、省くと SOUND_VOLUME
+sound() { afplay -v "${2:-$SOUND_VOLUME}" "/System/Library/Sounds/$1.aiff" >/dev/null 2>&1 & }
+nap() { perl -e "select(undef, undef, undef, $1)"; }
+read_screen() { cmux read-screen --workspace "$1" --surface "$2" 2>>"$LOG"; }
+# cmux から見た入力欄の状態 (empty / draft / dialog 等)
+box_state() {
+  cmux rpc surface.input_state "{\"workspace_id\":\"$1\",\"surface_id\":\"$2\"}" 2>>"$LOG" | jq -r '.state // ""'
+}
+armed_by() { [ "$(cat "$ARMED" 2>/dev/null)" = "$1" ]; }
+# 次の押下 (armed が自分の token $1 以外) が押されている間は真
+newer_press() { [ -e "$ARMED" ] && ! armed_by "$1"; }
+disarm() { armed_by "$1" && rm -f "$ARMED"; }
+
+# 画面下部に、フォーカスを奪わない小さなパネルで文字を出す (JXA)。
+# argv: 文字, 表示秒数, (任意) 2 行目に添える文字のファイル。ファイルは 0.2 秒ごとに読み直し、変わったら書き換える
+# why: cmux notify は宛先ペインのワークスペースが表示中だとバナーを引っ込め (送り先は常に表示中)、
+#      osascript の display notification はスクリプトエディタの通知許可がないと出ない。
+HUD_JS=$(cat <<'EOF'
+ObjC.import('Cocoa');
+function run(argv) {
+  const text = argv[0] || '';
+  const seconds = parseFloat(argv[1] || '3');
+  const liveFile = argv[2] || '';
+  $.NSApplication.sharedApplication.setActivationPolicy($.NSApplicationActivationPolicyAccessory);
+
+  const titleFont = $.NSFont.boldSystemFontOfSize(17);
+  const bodyFont = $.NSFont.systemFontOfSize(15);
+  const attrsOf = (font) => $.NSDictionary.dictionaryWithObjectForKey(font, $.NSFontAttributeName);
+  const titleAttrs = attrsOf(titleFont), bodyAttrs = attrsOf(bodyFont);
+  const padX = 22, padY = 12, gap = 4;
+  const vf = $.NSScreen.mainScreen.visibleFrame;
+  const maxBodyW = Math.floor(vf.size.width * 0.6);
+
+  const panel = $.NSPanel.alloc.initWithContentRectStyleMaskBackingDefer(
+    $.NSMakeRect(0, 0, 1, 1),
+    $.NSWindowStyleMaskBorderless | $.NSWindowStyleMaskNonactivatingPanel,
+    $.NSBackingStoreBuffered, false);
+  panel.level = $.NSStatusWindowLevel;
+  panel.opaque = false;
+  panel.hasShadow = true;
+  panel.backgroundColor = $.NSColor.clearColor;
+  panel.ignoresMouseEvents = true;
+  panel.collectionBehavior =
+    $.NSWindowCollectionBehaviorCanJoinAllSpaces | $.NSWindowCollectionBehaviorFullScreenAuxiliary;
+
+  // why: CALayer に CGColor を JXA から渡すと osascript が PAC 例外で落ちるので、NSBox で塗る
+  const box = $.NSBox.alloc.initWithFrame($.NSMakeRect(0, 0, 1, 1));
+  box.boxType = $.NSBoxCustom;
+  box.titlePosition = $.NSNoTitle;
+  box.borderWidth = 0;
+  box.cornerRadius = 12;
+  box.fillColor = $.NSColor.colorWithCalibratedWhiteAlpha(0.08, 0.88);
+  box.contentViewMargins = $.NSMakeSize(0, 0);
+
+  const title = $.NSTextField.labelWithString(text);
+  title.font = titleFont;
+  title.textColor = $.NSColor.whiteColor;
+  const body = $.NSTextField.labelWithString('');
+  body.font = bodyFont;
+  body.textColor = $.NSColor.colorWithCalibratedWhiteAlpha(0.85, 1);
+  // 長い文字起こしは、今話しているところ (末尾) が見えるよう先頭を省く
+  body.lineBreakMode = $.NSLineBreakByTruncatingHead;
+  box.addSubview(title);
+  box.addSubview(body);
+  panel.contentView = box;
+
+  // 2 行目の有無と長さに合わせて大きさを決め、画面下部の中央に置く
+  const layout = (bodyText) => {
+    const ts = $(text).sizeWithAttributes(titleAttrs);
+    const tw = Math.ceil(ts.width) + 4, th = Math.ceil(ts.height);
+    let bw = 0, bh = 0, g = 0;
+    if (bodyText) {
+      const bs = $(bodyText).sizeWithAttributes(bodyAttrs);
+      bw = Math.min(Math.ceil(bs.width) + 4, maxBodyW);
+      bh = Math.ceil(bs.height);
+      g = gap;
+    }
+    const w = Math.max(tw, bw) + padX * 2, h = th + g + bh + padY * 2;
+    panel.setFrameDisplay($.NSMakeRect(vf.origin.x + (vf.size.width - w) / 2, vf.origin.y + 60, w, h), true);
+    body.stringValue = bodyText;
+    body.hidden = !bodyText;
+    body.frame = $.NSMakeRect(padX, padY, bw, bh);
+    title.frame = $.NSMakeRect(padX, padY + bh + g, tw, th);
+  };
+  const readLive = () => {
+    if (!liveFile) return '';
+    const s = $.NSString.stringWithContentsOfFileEncodingError(liveFile, $.NSUTF8StringEncoding, null);
+    return s.isNil() ? '' : ObjC.unwrap(s).trim();
+  };
+
+  let shown = readLive();
+  layout(shown);
+  panel.orderFrontRegardless;
+
+  const deadline = Date.now() + seconds * 1000;
+  while (Date.now() < deadline) {
+    $.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.2));
+    const now = readLive();
+    if (now !== shown) { shown = now; layout(now); }
+  }
+}
+EOF
+)
+
+hud_hide() {
+  local pid
+  pid=$(cat "$HUD_PID" 2>/dev/null) || return 0
+  # PID が別のプロセスに再利用されていたら殺さない (comm はフルパスで返る)
+  case "$(ps -p "$pid" -o comm= 2>/dev/null)" in */osascript | osascript) kill "$pid" 2>/dev/null ;; esac
+  rm -f "$HUD_PID"
+}
+
+# この worker が出した表示がまだ出ているときだけ消す。
+# why: 離した直後に次の押下が始まると、その押下が出した「録音中」表示まで消してしまう
+hud_hide_mine() {
+  [ -n "${HUD_SHOWN:-}" ] && [ "$(cat "$HUD_PID" 2>/dev/null)" = "$HUD_SHOWN" ] && hud_hide
+  return 0
+}
+
+# $1 を $2 秒表示する。$3 (任意) のファイルの中身を 2 行目に添え、変わるたびに書き換える。先に出ている表示は消す
+hud_show() {
+  hud_hide
+  osascript -l JavaScript -e "$HUD_JS" "$1" "$2" "${3:-}" >/dev/null 2>>"$LOG" &
+  HUD_SHOWN=$!
+  echo "$HUD_SHOWN" >"$HUD_PID"
+  # hud_hide で kill したときに "Terminated" がログへ出ないよう、ジョブ管理から外す
+  disown
+}
+
+# $1 token  $2 ログ  $3 (任意) 画面に出す理由
+fail() {
+  log "$2"; disarm "$1"; sound Basso
+  [ -n "${3:-}" ] && hud_show "🎙 録音できませんでした：$3" 4
+}
+
+# armed が自分の token の間、録音キーを一定間隔で送り続け、終わったら送信の統計を 1 行出す。
+# argv: armed のパス, token, workspace, surface, キー, 間隔 (秒), 上限 (秒)
+# why: 1 回ごとに bash から cmux と sleep 用の perl を起動すると、混んでいるときに間隔が 200ms を超えやすいので、
+#      1 つの perl から送信の完了を待たずに起動し続ける
+SENDER_PL=$(cat <<'EOF'
+use strict; use warnings;
+use Time::HiRes qw(time sleep);
+use POSIX ':sys_wait_h';
+my ($armed, $token, $ws, $sf, $key, $interval, $max) = @ARGV;
+my @cmd = ('cmux', 'send-key', '--workspace', $ws, '--surface', $sf, $key);
+my ($sends, $inflight, $last_done, $max_gap, $over, $failed, $skipped) = (0, 0, undef, 0, 0, 0, 0);
+# cmux が固まって送信が返らなくなったときに、子プロセスが際限なく溜まってプロセス数の上限に当たるのを防ぐ
+my $max_inflight = 40;
+# 起動の間隔 (このプロセス自身の遅れ) と完了の間隔 (cmux / Claude Code 側の遅れも含む) を分けて記録する
+my ($last_spawn, $max_spawn_gap) = (undef, 0);
+sub armed { open(my $fh, '<', $armed) or return 0; my $t = <$fh> // ''; close $fh; return $t eq $token }
+# 送信の完了間隔 (≒ Claude Code にキーが届く間隔) を記録する
+sub reap {
+  while ((my $pid = waitpid(-1, WNOHANG)) > 0) {
+    $inflight--;
+    $failed++ if $? != 0; # ダイアログ表示中は cmux が送信を断る
+    my $now = time;
+    if (defined $last_done) { my $g = $now - $last_done; $max_gap = $g if $g > $max_gap; $over++ if $g > 0.2 }
+    $last_done = $now;
+  }
+}
+my $start = time; my $next = $start; my $ended = 'released';
+while (armed()) {
+  if (time - $start >= $max) { $ended = 'limit'; last }
+  my $pid;
+  if ($inflight >= $max_inflight) { $skipped++ } else { $pid = fork }
+  if (defined $pid && $pid == 0) { open STDOUT, '>', '/dev/null'; open STDERR, '>', '/dev/null'; exec @cmd; exit 127 }
+  if ($pid) {
+    $sends++; $inflight++;
+    my $t = time;
+    if (defined $last_spawn) { my $g = $t - $last_spawn; $max_spawn_gap = $g if $g > $max_spawn_gap }
+    $last_spawn = $t;
+  }
+  $next += $interval;
+  while ((my $d = $next - time) > 0) { reap(); sleep($d < 0.01 ? $d : 0.01) }
+  $next = time if $next < time - $interval; # 大きく遅れたら追いつこうと連打しない
+}
+my $deadline = time + 2;
+while ($inflight > 0 && time < $deadline) { reap(); sleep 0.01 }
+printf "ended=%s sends=%d failed=%d skipped=%d max_spawn_gap=%.0fms max_done_gap=%.0fms done_gaps_over_200ms=%d",
+  $ended, $sends, $failed, $skipped, $max_spawn_gap * 1000, $max_gap * 1000, $over;
+EOF
+)
+
+# 押している間 0.5 秒ごとに画面を見て、入力欄の今の中身を $LIVE に書き (録音中の表示が読む)、
+# 録音が途中で止まるたびに音で知らせ、$DROPS に 1 行ずつ記録する。
+# 止まっても続きのキーで録音は再開し、文字起こしは入力欄に残るが、止まっていた間の声は抜ける
+watch_drops() {
+  local token=$1 ws=$2 sid=$3 started=$SECONDS prev=listening cur screen
+  while [ -e "$SENDING" ] && armed_by "$token"; do
+    nap 0.5
+    screen=$(read_screen "$ws" "$sid")
+    # 読んでいる間に離されていたら、止まったのは離したためなので数えない
+    { [ -e "$SENDING" ] && armed_by "$token"; } || break
+    # 画面を読めなかった回は録音の状態がわからないので、途切れとも入力欄が空になったとも扱わない
+    [ -n "$screen" ] || continue
+    live_line "$(input_text <<<"$screen")" >"$LIVE.tmp" && mv -f "$LIVE.tmp" "$LIVE"
+    cur=$(voice_state <<<"$screen")
+    if [ "$prev" = listening ] && [ "$cur" != listening ]; then
+      log "start: recording dropped while held on $sid ($((SECONDS - started))s after start)"
+      sound Pop
+      echo x >>"$DROPS"
+    fi
+    prev=$cur
+  done
+}
+
+# 離した後、文字起こしの確定を待って次にすることを返す (enter / nothing / blocked / timeout)。
+# 次にすることと入力欄が SETTLE_SAME 回続けて同じなら確定とみなす。
+# 確定していない文字は 20 回 (4 秒ほど) 見ても確定しなければ、足された文字はないとみなす。
+# 待つ間に次の押下 (armed が自分の token $4 以外) が始まったら、録音中に Enter を押さないよう、その押下が
+# 終わるまで待ってから数え直す。次の押下が録音を始められなかったときも、今回の分はこの worker が送る
+wait_settled() {
+  local ws=$1 sid=$2 before=$3 token=$4 screen step now prev="" same=0 unconfirmed=0 n=0
+  while [ "$n" -lt "$SETTLE_POLLS" ]; do
+    if newer_press "$token"; then
+      log "start: a newer press started before Enter on $sid; waiting for it"
+      wait_newer_press "$token" || break
+      prev="" same=0 unconfirmed=0 n=0
+    fi
+    n=$((n + 1))
+    screen=$(read_screen "$ws" "$sid")
+    now=$(input_text <<<"$screen")
+    step=$(next_step "$(voice_state <<<"$screen")" "$(box_state "$ws" "$sid")" "$before" "$now")
+    case "$step" in
+      wait) prev="" ;;
+      unconfirmed)
+        prev=""
+        unconfirmed=$((unconfirmed + 1))
+        [ "$unconfirmed" -ge 20 ] && { echo nothing; return; }
+        ;;
+      *)
+        if [ "$step|$now" = "$prev" ]; then
+          same=$((same + 1))
+          [ "$same" -ge "$SETTLE_SAME" ] && { echo "$step"; return; }
+        else
+          prev="$step|$now"
+          same=1
+        fi
+        ;;
+    esac
+    nap 0.1
+  done
+  echo timeout
+}
+
+do_start() {
+  local token=$1 ids ws sid cur target label before_state before screen ok=""
+  # CC_VOICE_PTT_TARGET="<workspace_id> <surface_id>" は、フォーカスを動かさずに試すための指定
+  ids=${CC_VOICE_PTT_TARGET:-$(cmux identify --no-caller --id-format both 2>>"$LOG" \
+    | jq -r '.focused | "\(.workspace_id // "") \(.surface_id // "")"')}
+  read -r ws sid <<<"$ids"
+  [ -n "$ws" ] && [ -n "$sid" ] || { fail "$token" "start: cmux identify failed (socket access denied?)"; return; }
+  cur=$(cmux current --limit 200 --json 2>>"$LOG")
+  [ -n "$cur" ] || { fail "$token" "start: cmux current failed" "cmux からセッションの一覧を取れませんでした"; return; }
+  target=$(resolve_target "$ws" "$sid" <<<"$cur")
+  case "$target" in
+    "$sid") ;;
+    none | "")
+      fail "$token" "start: no live Claude Code session in workspace $ws (focused $sid)" \
+        "このワークスペースでは Claude Code が動いていません"
+      return
+      ;;
+    many)
+      fail "$token" "start: focused $sid has no Claude Code and workspace $ws has several" \
+        "Claude Code が複数あるので、送り先のペインをクリックしてください"
+      return
+      ;;
+    *)
+      log "start: focused $sid has no Claude Code; using $target in the same workspace"
+      sid=$target
+      ;;
+  esac
+  label=$(pane_label "$sid" <<<"$cur")
+  label=${label:-名前なし}
+  before_state=$(pane_state "$sid" <<<"$cur")
+  before=$(read_screen "$ws" "$sid" | input_text)
+  # why: 録音前の入力欄がわからないと、書きかけの下書きを文字起こしと取り違えて Enter で送ってしまう。
+  #      入力欄が見えないペインはどのみち録音を確かめられないので、ここで止める
+  [ -n "$before" ] || { fail "$token" "start: input box not visible on $sid" "「${label}」の入力欄が見えません"; return; }
+
+  # hold モードは最初の 1 回で録音を始め、続きのキーを 2 秒ほど待つ。その間に録音できたかを確かめる
+  cmux send-key --workspace "$ws" --surface "$sid" "$PTT_KEY" >/dev/null 2>>"$LOG"
+  for _ in 1 2 3 4 5 6; do
+    nap 0.15
+    screen=$(read_screen "$ws" "$sid")
+    if screen_is_tap_recording <<<"$screen"; then
+      # tap のままのセッションに送り続けると開始と停止 (=送信) を繰り返すので、録音を取り消して止める
+      cmux send-key --workspace "$ws" --surface "$sid" escape >/dev/null 2>>"$LOG"
+      fail "$token" "start: $sid is still in tap mode" "「${label}」は録音方式が tap のままです（/voice hold）"
+      return
+    fi
+    if [ "$(voice_state <<<"$screen")" = listening ]; then ok=1; break; fi
+  done
+  [ -n "$ok" ] || { fail "$token" "start: recording did not start on $sid" "「${label}」で録音が始まりませんでした"; return; }
+  if ! armed_by "$token"; then
+    if [ -e "$ARMED" ]; then
+      # 次の押下がもう始まっている。同じ録音を共有しているので、取り消すと次の押下の録音まで止めてしまい、
+      # 取り消しの表示も次の押下の「録音中」表示を消してしまう。録音は次の押下に任せる
+      log "start: released too early on $sid, but a newer press has started; leaving the recording to it"
+      return
+    fi
+    # 長押しの判定直後に離した (誤操作の可能性が高い)。最初の 1 回で始まった録音は 2 秒ほど続き、
+    # その間に拾った声が入力欄に入るので、録音中なのを確かめてから取り消す
+    [ "$(read_screen "$ws" "$sid" | voice_state)" = listening ] \
+      && cmux send-key --workspace "$ws" --surface "$sid" escape >/dev/null 2>>"$LOG"
+    log "start: released too early; cancelled on $sid"
+    sound Funk
+    hud_show "短い押下のため取り消しました → $label" 2
+    return
+  fi
+  # pri は送り続けるキーの間隔が乱れたときの原因調べに使う (Karabiner から起動されると低くなりうる)
+  log "start: recording on $sid ($label), before_state=$before_state, pri=$(ps -o pri= -p $$ | tr -d ' ')"
+  local started_at
+  started_at=$(now_ms)
+  sound Tink
+  LIVE="$STATE_DIR/live.$token"
+  live_line "$before" >"$LIVE"
+  hud_show "🎙 録音中 → $label" "$MAX_SECONDS" "$LIVE"
+
+  # Space を離す (armed が自分の token でなくなる) か上限に達するまで送り続ける
+  SENDING="$STATE_DIR/sending.$token"
+  DROPS="$STATE_DIR/drops.$token"
+  : >"$SENDING"
+  : >"$DROPS"
+  watch_drops "$token" "$ws" "$sid" &
+  local watcher=$! stats drops
+  stats=$(perl -e "$SENDER_PL" "$ARMED" "$token" "$ws" "$sid" "$PTT_KEY" "$REPEAT_INTERVAL" "$MAX_SECONDS" 2>>"$LOG")
+  rm -f "$SENDING"
+  wait "$watcher"
+  drops=$(wc -l <"$DROPS" | tr -d ' ')
+  rm -f "$DROPS"
+  hud_hide_mine
+  rm -f "$LIVE" "$LIVE.tmp"
+
+  local released=$SECONDS result i
+  case "$stats" in
+    ended=limit*)
+      # まだ押されているので話の途中。文字起こしは入力欄に残し、続きは次の長押しで足してもらう
+      log "start: stopped at the ${MAX_SECONDS}s limit while still held on $sid ($stats, drops=$drops)"
+      result=capped
+      ;;
+    *)
+      log "start: released on $sid ($stats, drops=$drops)"
+      result=$(wait_settled "$ws" "$sid" "$before" "$token")
+      ;;
+  esac
+
+  if [ "$result" = enter ]; then
+    # 離した直後に次の押下があると、2 つの worker が同じ入力欄の確定を同時に見届ける。
+    # 両方が Enter を押すと、2 回目が送信待ちの発言をすぐ送ってしまう (作業中の Claude を止める) ので、
+    # Enter は 1 つずつ押し、押す直前に入力欄を見直す
+    lock_enter "$sid"
+    # 確定を見届けてから鍵を取るまでに次の押下が始まっていたら、録音中に Enter を押さないよう、その押下が
+    # 終わるのを待って確定を見直す。次の押下が録音を始められなかったときも、今回の分はこの worker が送る
+    while newer_press "$token"; do
+      unlock_enter "$sid"
+      result=$(wait_settled "$ws" "$sid" "$before" "$token")
+      [ "$result" = enter ] || break
+      lock_enter "$sid"
+    done
+    if [ "$result" = enter ]; then
+      result=$(enter_action "$(box_state "$ws" "$sid")")
+      if [ "$result" = enter ]; then
+        if ! cmux send-key --workspace "$ws" --surface "$sid" enter >/dev/null 2>>"$LOG"; then
+          # cmux はダイアログが回答待ちのときに送信を断る
+          result=blocked
+        else
+          mark_entered "$sid"
+          result=inserted
+          for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+            nap 0.2
+            if is_submitted "$before_state" "$(cmux current --limit 200 --json 2>>"$LOG" | pane_state "$sid")" \
+              "$(box_state "$ws" "$sid")"; then
+              result=sent
+              break
+            fi
+          done
+        fi
+      fi
+      unlock_enter "$sid"
+    fi
+  fi
+  if [ "$result" = nothing ]; then
+    if entered_since "$sid" "$started_at"; then
+      # 前の押下の worker が、今回の分も入った入力欄で先に Enter を押した
+      result=merged
+    elif [ "$before_state" != working ] \
+      && [ "$(cmux current --limit 200 --json 2>>"$LOG" | pane_state "$sid")" = working ]; then
+      # autoSubmit が有効なままのセッションは Claude Code が自分で送信し、入力欄が空に戻る
+      result=autosent
+    fi
+  fi
+  log "start: result=$result on $sid ($((SECONDS - released))s after release)"
+
+  local note=""
+  [ "$drops" -gt 0 ] && note="（途中で ${drops} 回途切れました）"
+  # 結果を待つ間に次の録音が始まっていたら、その「録音中」表示を消さないよう知らせない
+  if [ ! -e "$ARMED" ] || armed_by "$token"; then
+    case "$result" in
+      sent) sound Glass "$SENT_VOLUME"; hud_show "✓ 送信しました${note} → $label" 3 ;;
+      autosent)
+        log "start: $sid submitted by Claude Code itself (voice.autoSubmit still on in that session?)"
+        sound Glass "$SENT_VOLUME"; hud_show "✓ 送信されました（自動送信が有効なセッションです）→ $label" 4 ;;
+      inserted) sound Funk; hud_show "入力欄に入れましたが送信できませんでした → $label" 4 ;;
+      blocked) sound Funk; hud_show "入力欄が見えないため送信しませんでした（ダイアログ表示中？）→ $label" 4 ;;
+      timeout) sound Funk; hud_show "文字起こしが終わらず未送信です → $label" 4 ;;
+      nothing) sound Funk; hud_show "聞き取れませんでした → $label" 3 ;;
+      capped) sound Funk; hud_show "録音の上限（$((MAX_SECONDS / 60)) 分）で止めました。送信していません → $label" 5 ;;
+      merged) ;; # 先に Enter を押した worker が知らせる
+    esac
+  fi
+  disarm "$token"
+}
+
+detach() {
+  perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' -- "$0" __worker "$1" </dev/null >>"$LOG" 2>&1 &
+}
+
+self_test() {
+  local fails=0
+  check() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1 (want [$2], got [$3])"; fails=$((fails + 1)); fi; }
+  rc() { "$@"; echo $?; }
+  local sep='────────'
+
+  local rec rec2 idle meter_above noprompt listening processing hint_far
+  rec=$(printf '%s\n' 'body' "$sep" '❯ abc▂' "$sep" '  5h: ▓▓░░')
+  rec2=$(printf '%s\n' 'body' "$sep" '❯ abc' '  line2▁   ' "$sep" '  status')
+  idle=$(printf '%s\n' 'body' "$sep" '❯ Try "x"' "$sep" '  5h: ▓▓░░')
+  meter_above=$(printf '%s\n' 'level ▂' "$sep" '❯ abc' "$sep" 'status ▂')
+  noprompt=$(printf '%s\n' 'body ▂' 'Do you want to proceed?')
+  listening=$(printf '%s\n' 'body' '                    listening…' "$sep" '❯ abc' "$sep")
+  processing=$(printf '%s\n' 'body' '                    processing…' "$sep" '❯ abc' "$sep")
+  hint_far=$(printf '%s\n' 'processing…' 'a' 'b' 'c' "$sep" '❯ abc' "$sep")
+  check "meter on prompt line"        listening "$(voice_state <<<"$rec")"
+  check "meter on 2nd input line"     listening "$(voice_state <<<"$rec2")"
+  check "no meter"                    idle "$(voice_state <<<"$idle")"
+  check "meter outside input box"     idle "$(voice_state <<<"$meter_above")"
+  check "no prompt line"              idle "$(voice_state <<<"$noprompt")"
+  check "listening hint"              listening "$(voice_state <<<"$listening")"
+  check "processing hint"             processing "$(voice_state <<<"$processing")"
+  check "hint far above prompt"       idle "$(voice_state <<<"$hint_far")"
+
+  check "input text strips meter"     "❯ abc" "$(input_text <<<"$rec")"
+  check "input text multi-line"       "$(printf '❯ abc\n  line2')" "$(input_text <<<"$rec2")"
+  check "input text empty prompt"     "❯" "$(input_text <<<"$(printf '%s\n' "$sep" '❯ ' "$sep")")"
+  check "input text, nbsp + meter"    "❯" "$(input_text <<<"$(printf '%s\n❯\302\240▂\n%s\n' "$sep" "$sep")")"
+  check "input text, nbsp + draft"    "❯ abc" "$(input_text <<<"$(printf '%s\n❯\302\240abc\302\240▂\n%s\n' "$sep" "$sep")")"
+  # 選択肢ダイアログ表示中の実画面を縮めたもの。過去の発言も選択肢も ❯ で始まるが、どちらも入力欄ではない
+  local dialog
+  dialog=$(printf '%s\n' '' '❯ AskUserQuestion で質問して' '' '' "$sep" ' ☐ 好きな果物' '' 'どちらが好きですか？' '' \
+    '❯ 1. りんご' '     りんごの方が好き' '  2. みかん' "$sep" '  4. Chat about this' '' 'Enter to select')
+  check "dialog: no input box"        "" "$(input_text <<<"$dialog")"
+  check "dialog: voice idle"          idle "$(voice_state <<<"$dialog")"
+  check "dialog: no new text"         1 "$(rc has_new_text '❯' "$(input_text <<<"$dialog")")"
+  check "past message is not input"   "" "$(input_text <<<"$(printf '%s\n' 'body' '❯ old message' 'reply')")"
+
+  local tap tapfar
+  tap=$(printf '%s\n' 'body' '                ⏺ REC · tap to send' "$sep" '❯ ▂' "$sep")
+  tapfar=$(printf '%s\n' '⏺ REC · tap to send' 'a' 'b' 'c' 'd' "$sep" '❯ ' "$sep")
+  check "tap REC above prompt"        0 "$(rc screen_is_tap_recording <<<"$tap")"
+  check "tap REC far above prompt"    1 "$(rc screen_is_tap_recording <<<"$tapfar")"
+  check "no tap REC"                  1 "$(rc screen_is_tap_recording <<<"$rec")"
+
+  local live ended
+  live='{"items":[{"projections":[{"panel_id":"P1"}],"agents":[{"kind":"claude","state":"ended"},{"kind":"claude","state":"idle"}]}]}'
+  ended='{"items":[{"projections":[{"panel_id":"P1"}],"agents":[{"kind":"claude","state":"ended"}]},{"projections":[{"panel_id":"P2"}],"agents":[]}]}'
+  check "state of live session"       "idle" "$(pane_state P1 <<<"$live")"
+  check "state when only ended"       "" "$(pane_state P1 <<<"$ended")"
+
+  # W1: Claude 1 つ + 終了したセッションのペイン、W2: Claude 2 つ、W3: Claude なし。PANEL は items に出ないパネル
+  local panes='{"items":[
+    {"projections":[{"panel_id":"T1","workspace_id":"W1"}],"agents":[{"kind":"claude","state":"idle"}]},
+    {"projections":[{"panel_id":"T2","workspace_id":"W1"}],"agents":[{"kind":"claude","state":"ended"}]},
+    {"projections":[{"panel_id":"T3","workspace_id":"W2"}],"agents":[{"kind":"claude","state":"working"}]},
+    {"projections":[{"panel_id":"T4","workspace_id":"W2"}],"agents":[{"kind":"claude","state":"idle"}]},
+    {"projections":[{"panel_id":"T5","workspace_id":"W3"}],"agents":[]}]}'
+  check "target: focused pane"        T1 "$(resolve_target W1 T1 <<<"$panes")"
+  check "target: panel → Claude"      T1 "$(resolve_target W1 PANEL <<<"$panes")"
+  check "target: ended → live Claude" T1 "$(resolve_target W1 T2 <<<"$panes")"
+  check "target: focused among many"  T4 "$(resolve_target W2 T4 <<<"$panes")"
+  check "target: panel among many"    many "$(resolve_target W2 PANEL <<<"$panes")"
+  check "target: no Claude"           none "$(resolve_target W3 T5 <<<"$panes")"
+  check "target: other workspace"     none "$(resolve_target W9 T1 <<<"$panes")"
+
+  local labeled='{"items":[{"label":"開発フロー","projections":[{"panel_id":"P1"}],"agents":[]},{"projections":[{"panel_id":"P2"}]}]}'
+  check "label of pane"               "開発フロー" "$(pane_label P1 <<<"$labeled")"
+  check "pane without label"          "" "$(pane_label P2 <<<"$labeled")"
+  check "label of unknown pane"       "" "$(pane_label P9 <<<"$labeled")"
+
+  local long tail60
+  long=$(perl -CSD -e 'print "\x{276F} ", "x" x 10, "\x{3042}" x 60')
+  tail60=$(perl -CSD -e 'print "\x{2026}", "\x{3042}" x 60')
+  check "live: empty prompt"          "" "$(live_line '❯')"
+  check "live: hint only"             "" "$(live_line '❯ Try "x"')"
+  check "live: queued placeholder"    "" "$(live_line '❯ Press up to edit queued messages')"
+  check "live: no input box"          "" "$(live_line '')"
+  check "live: draft"                 "abc" "$(live_line '❯ abc')"
+  check "live: wrapped japanese"      "あいうえお" "$(live_line "$(printf '❯ あいう\n  えお')")"
+  check "live: wrapped english"       "hello world" "$(live_line "$(printf '❯ hello\n  world')")"
+  check "live: long keeps the tail"   "$tail60" "$(live_line "$long")"
+  check "live: exactly the limit"     "${tail60#…}" "$(live_line "❯ ${tail60#…}")"
+
+  check "new text: appended to draft" 0 "$(rc has_new_text '❯ abc' '❯ abc hello')"
+  check "new text: into empty"        0 "$(rc has_new_text '❯' '❯ hello')"
+  check "new text: over hint"         0 "$(rc has_new_text '❯ Try "x"' '❯ hello')"
+  check "no new text: draft same"     1 "$(rc has_new_text '❯ abc' '❯ abc')"
+  check "no new text: still empty"    1 "$(rc has_new_text '❯' '❯')"
+  check "no new text: hint came back" 1 "$(rc has_new_text '❯' '❯ Try "x"')"
+  check "no new text: hint vanished"  1 "$(rc has_new_text '❯ Try "x"' '❯')"
+  check "no new text: no input box"   1 "$(rc has_new_text '❯ abc' '')"
+  check "step: still recording"       wait "$(next_step listening draft '❯' '❯ hello')"
+  check "step: finalizing"            wait "$(next_step processing empty '❯' '❯ hel')"
+  check "step: confirmed new text"    enter "$(next_step idle draft '❯ abc' '❯ abc hello')"
+  check "step: interim text"          unconfirmed "$(next_step idle empty '❯' '❯ hel')"
+  check "step: hint changed"          unconfirmed "$(next_step idle empty '❯ Try "x"' '❯ Press up to edit queued messages')"
+  check "step: draft unchanged"       nothing "$(next_step idle draft '❯ abc' '❯ abc')"
+  check "step: still empty"           nothing "$(next_step idle empty '❯' '❯')"
+  check "step: dialog"                blocked "$(next_step idle dialog '❯ abc' '❯ abc hello')"
+  check "step: no input box"          blocked "$(next_step idle empty '❯ abc' '')"
+  check "submitted: idle -> working"  0 "$(rc is_submitted idle working draft)"
+  check "submitted: input cleared"    0 "$(rc is_submitted working working empty)"
+  check "not submitted: text remains" 1 "$(rc is_submitted idle idle draft)"
+  check "not submitted: still working" 1 "$(rc is_submitted working working draft)"
+  check "not submitted: dialog"       1 "$(rc is_submitted working working dialog)"
+  check "enter: text remains"         enter "$(enter_action draft)"
+  check "enter: sent by other worker" merged "$(enter_action empty)"
+  check "enter: dialog"               blocked "$(enter_action dialog)"
+  check "enter: state unknown"        blocked "$(enter_action '')"
+  [ "$fails" -eq 0 ]
+}
+
+mkdir -p "$STATE_DIR"
+case "${1:-}" in
+  start)
+    token="$$.$RANDOM"
+    printf '%s' "$token" >"$ARMED"
+    detach "$token"
+    ;;
+  # キーを離した時。Karabiner 側で armed があるときだけ呼ぶ
+  stop) rm -f "$ARMED" ;;
+  __worker)
+    # 差し替えた後も detach で開いた古いログ (消えたファイル) に stdout / stderr が向いたままにならないよう開き直す
+    [ -f "$LOG" ] && [ "$(stat -f %z "$LOG")" -gt 524288 ] && tail -n 500 "$LOG" >"$LOG.$$.tmp" && mv "$LOG.$$.tmp" "$LOG" \
+      && exec >>"$LOG" 2>&1
+    # ペインごとに増える Enter の記録は、1 日経てば押下の重なりに関わらないので消す
+    find "$STATE_DIR" -maxdepth 1 -name 'entered.*' -mtime +1 -delete 2>/dev/null
+    do_start "$2"
+    ;;
+  --self-test) self_test ;;
+  *) echo "usage: cc-voice-ptt start|stop|--self-test" >&2; exit 2 ;;
+esac

@@ -285,7 +285,8 @@
   "tui": "fullscreen",
   "voice": {
     "enabled": true,
-    "mode": "hold"
+    "mode": "hold",
+    "autoSubmit": false
   },
   "autoMemoryEnabled": true,
   "skipWorkflowUsageWarning": true,

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://www.schemastore.org/claude-code-keybindings.json",
+  "$docs": "https://code.claude.com/docs/en/keybindings",
+  "bindings": [
+    {
+      "context": "Global",
+      "bindings": {
+        "ctrl+s": "app:toggleDiffNoiseFilter",
+        "meta+s": "app:toggleDiffNoiseFilter"
+      }
+    },
+    {
+      "context": "Chat",
+      "bindings": {
+        "ctrl+s": null,
+        "ctrl+x s": "chat:stash",
+        "ctrl+q": "voice:pushToTalk"
+      }
+    }
+  ]
+}

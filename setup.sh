@@ -14,12 +14,14 @@ TARGETS=(
   "shell:.zshrc / zshrc.local/<env>.zsh / .bashrc / .bash_profile / bashrc.local/<env>.bash のリンクと fzf-tab の clone"
   "claude-settings:settings.json を base+common+env でマージして ~/.claude/settings.json へ"
   "claude-md:CLAUDE.md を base+env でマージし、FABLE.md と併せてリンク"
+  "keybindings:Claude Code の keybindings.json を ~/.claude へ"
   "skills:スキル・サブエージェント定義・出力スタイルのリンク (第三者リポの clone を含む)"
   "hooks:permission 系 hook スクリプトのリンク"
   "statusline:statusLine ラッパ・ccstatusline の表示設定・RunCat Neo 用スナップショット生成・キャッシュ寿命ゲージのリンク"
   "reflect:reflect 無人実行 (SessionEnd hook + launchd 夜間ドライバ)"
   "cmux-pill:cmux のサイドバーピル塗り替え常駐 (launchd)"
   "cmux-sidebars:cmux の自作サイドバー (cmux/sidebars/my-btop.js) を ~/.config/cmux/sidebars へ"
+  "karabiner:Karabiner-Elements のルール (karabiner/rules/*.json) を karabiner.json へ差し込む"
   "prefixes:segment-allow.prefixes を permissions.allow から再生成 (claude-settings の後)"
   "mcp:mcp/ 配下のヘルパーをリンクし、settings.local/<env>.json の mcpServers を ~/.claude.json へマージ"
 )
@@ -572,6 +574,11 @@ target_claude_md() {
             "$HOME/.claude/FABLE.md"
 }
 
+target_keybindings() {
+  link_file "$DOTFILES_DIR/.claude/keybindings.json" \
+            "$HOME/.claude/keybindings.json"
+}
+
 target_skills() {
   link_file "$DOTFILES_DIR/.claude/skills-global/docbase-mermaid/SKILL.md" \
             "$HOME/.claude/skills/docbase-mermaid/SKILL.md"
@@ -1108,6 +1115,45 @@ target_cmux_pill() {
 target_cmux_sidebars() {
   link_file "$DOTFILES_DIR/cmux/sidebars/my-btop.js" \
     "$HOME/.config/cmux/sidebars/my-btop.js"
+}
+
+# why karabiner.json をリンクにせず、ルールだけを差し込む: Karabiner は設定画面での変更をこのファイルへ
+#      書き戻すので、リンクにすると dotfiles 側が書き換わる。ルールは description で見分け、同じものが
+#      あればその位置で置き換え (並び順がルールの優先順位なので動かさない)、なければ末尾に足す。
+#      ルール中の @HOME@ はこの Mac の $HOME に置き換える (公開リポにユーザー名を書かないため)
+target_karabiner() {
+  local conf="$HOME/.config/karabiner/karabiner.json" rule tmp
+  if [ ! -f "$conf" ]; then
+    echo "skip: $conf がありません (Karabiner-Elements が入っていない)"
+    return
+  fi
+  if ! command -v jq &>/dev/null; then
+    echo "警告: jqがインストールされていません。Karabiner のルールの差し込みをスキップします。"
+    return
+  fi
+  for rule in "$DOTFILES_DIR/karabiner/rules/"*.json; do
+    [ -e "$rule" ] || continue
+    tmp="$(mktemp)"
+    # why if で受ける: set -e のままだと、ルールの JSON が壊れているだけで後続のターゲットまで止まる
+    if ! jq --indent 4 --arg home "$HOME" --slurpfile r "$rule" '
+      ($r[0] | walk(if type == "string" then gsub("@HOME@"; $home) else . end)) as $rule
+      | .profiles |= map(.complex_modifications.rules |= (
+          if any(.[]?; .description == $rule.description)
+          then map(if .description == $rule.description then $rule else . end)
+          else (. // []) + [$rule] end))' "$conf" >"$tmp"; then
+      echo "警告: ${rule##*/} を $conf へ差し込めませんでした (jq が失敗。$conf はそのまま)"
+      rm -f "$tmp"
+      continue
+    fi
+    if cmp -s "$tmp" "$conf"; then
+      echo "skip: $conf (${rule##*/} は反映済み)"
+    else
+      # why mv でなく書き戻す: mv だとファイルの権限 (Karabiner が作った 600) が mktemp のものに変わる
+      cat "$tmp" >"$conf"
+      echo "update: $conf (${rule##*/})"
+    fi
+    rm -f "$tmp"
+  done
 }
 
 # why: segment-allow.sh の safe-prefix を静的 allow から派生させる。

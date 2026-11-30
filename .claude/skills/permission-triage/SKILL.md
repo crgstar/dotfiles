@@ -51,7 +51,7 @@ for ev in PreToolUse PermissionRequest; do
     .claude/settings.merged.json | sort -u |
   while read -r h; do
     printf '%-18s %-34s ' "$ev" "$(basename "${h##* }")"
-    eval "$h" < "$TMP/in-$ev.json" |
+    ( export TMPDIR="$(mktemp -d "$TMP/gate-XXXXXX")"; eval "$h" ) < "$TMP/in-$ev.json" |
       jq -rc '.hookSpecificOutput | (.permissionDecision // .decision.behavior // "{}")' 2>/dev/null ||
       echo "(hook が異常終了。判定不能)"
   done
@@ -62,6 +62,12 @@ echo "TMP=$TMP"
 JSON の組み立てに python を使わない。python は許可リストに無いので、切り分け用のコマンド自身が
 確認に落ちて手が止まる。
 
+hook は 1 回ずつ空の TMPDIR で起動する。一部の hook は同じコマンドを 2 回目に受けると判定を変え、
+その記録を TMPDIR に残すため。
+
+問題のコマンドが確認の要る形だと、このスクリプト自身も確認になる (先頭の `cd` があるので、
+長い複合コマンドの差し戻しは受けない)。分けずにそのまま承認する。
+
 出力した「検査対象」が問題のコマンドと一字一句同じか確かめてから、判定を読む。
 同じ hook でもイベントで判定が変わる (`segment-allow.sh` が `ask` を返すのは PreToolUse だけ) ので、
 各行の先頭に出るイベントごとに読む。
@@ -71,11 +77,13 @@ JSON の組み立てに python を使わない。python は許可リストに無
 - `{}` — その hook は判定を放棄し、静的ルールに委ねた
 - `allow` — その hook が通した。確認は出ない
 - `ask` — その hook が止めた。**ダイアログが出て人間の手が止まる**
-- `deny` — その hook が止めた。**ダイアログは出ず、理由がモデルへ返って書き直しになる**
+- `deny` — その hook が止めた。**ダイアログは出ず、理由がモデルへ返って書き直しになる**。
+  理由文に「出し直し方:」の見出しがあれば、長い複合コマンドの差し戻し。確認が要る部分を分けて出し直すのが打ち手で、
+  同じコマンドのまま出し直すと 2 回目は `ask` になる
 
 `ask` と `deny` は「止めた」点は同じでも、手が止まるかどうかが違う。目的が「毎回聞かれるのを
 止めたい」なら、この区別が打ち手を決める。理由の全文が要るときは
-`eval "$h" < "$TMP/in-<イベント名>.json"` を単独で叩く。
+`( export TMPDIR="$(mktemp -d)"; bash ~/.claude/hooks/<hook 名>.sh ) < <最後に出た TMP>/in-<イベント名>.json` を単独で叩く。
 
 `rm` の切り分けだけは `session_id` に実セッションの値が要る (scratchpad の実パスと照合するため)。
 

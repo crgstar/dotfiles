@@ -1206,6 +1206,50 @@ _gw_resolve_urls() {
   git -C "$dir" remote get-url --push --all "$remote" 2>/dev/null
 }
 
+# 判定 (リポの設定を読む): コマンド中の git の add / commit / push がすべて、許可の一覧に載ったリポへの操作と
+# 読めるなら 0。長い複合コマンドを差し戻して分けさせてよいかに使う (lib/bash-safety.sh の split_gate_wants_split)。
+# 分けた後は 1 つずつ is_allowed_git_write が判定するので、ここでは分けた後に確認なしで通りうるかだけを見る。
+# 読めないもの (決まった形でない書き込み・相対パスの -C・cwd が無い・リモートを確定できない) か、
+# 行き先を変えうる前段 (cd・変数の代入・export・git checkout 等。分けると持ち越されないものがある) があれば 1。
+# push は位置引数の行き先 (`git push <リモート>`) を見るため、_gw_args_ok を通して GW_PUSH_REPO を取る。
+# 引数が確認なしで通らない形なら、分けても push は確認になるので差し戻さない。
+# why PRETOOL_MAX_CHARS を超えたら 1: split_segments は 1 文字ずつ回すので、4 万字で bash 5 は 16 秒・bash 3.2 は
+#   81 秒かかった (実測)。pretool_decision が同じ上限で解析を止めているのと揃える。
+_split_git_writes_permitted() {
+  local cmd="$1" seg dir urls u
+  [ "${#cmd}" -le "$PRETOOL_MAX_CHARS" ] || return 1
+  _gw_load_allow_list
+  while IFS= read -r -d '' seg; do
+    if ! _seg_mentions_git_write "$seg"; then
+      _gw_changes_env "$seg" && return 1
+      continue
+    fi
+    _gw_parse "$seg" || return 1
+    case "$GW_DIR_ARG" in
+      '') dir="$GW_CWD" ;;
+      /*) dir="$GW_DIR_ARG" ;;
+      *) return 1 ;;
+    esac
+    [ -n "$dir" ] || return 1
+    _gw_args_ok "$GW_OP" ${GW_ARGS[@]+"${GW_ARGS[@]}"} || return 1
+    urls="$(_gw_resolve_urls "$dir" "$GW_OP" "$GW_PUSH_REPO")" || return 1
+    [ -n "$urls" ] || return 1
+    while IFS= read -r u; do
+      [ -n "$u" ] || continue
+      _gw_permitted "$(_gw_identity "$u")" "$GW_OP" "$GW_ALLOW_LIST" || return 1
+    done <<< "$urls"
+  done < <(split_segments "$cmd")
+  return 0
+}
+
+# 純粋判定: 文字列に git の書き込みが語として現れるか、サブコマンドの位置に glob があるか
+# (pretool_decision が gw=1 を立てる条件と同じ)。差し戻してよいかを _split_git_writes_permitted に回すかの判定に使う。
+_mentions_git_write_or_glob() {
+  local norm
+  norm="$(_normalize_for_mention "$1")"
+  [[ "$norm" =~ $_GIT_WRITE_MENTION_RE || "$norm" =~ $_GIT_GLOB_SUB_RE ]]
+}
+
 # _gw_parse で形と分かったセグメントを、確認なしで通せるか判定する。0: 通す / 1: 通さない (理由は _why)。
 is_allowed_git_write() {
   local dir urls u n=0 rc=0
@@ -1255,17 +1299,20 @@ is_safe_segment() {
   [ -z "$seg" ] && return 1
 
   # gh api の出力を一時ファイルへ保存する `> /tmp/...` / `>> /tmp/...` は
-  # 実運用で多用するため例外的に許可する。リダイレクト先は /tmp/ 配下の
+  # 実運用で多用するため例外的に許可する。リダイレクト先は /tmp/ 配下か
+  # Claude Code の scratchpad (/private/tmp/claude-<uid>/...) 配下の
   # リテラルパス（空白・変数展開・.. を含まない）に限定し、リダイレクト部を
-  # 剥がして残りを通常判定に回す。/tmp 以外・変数展開ありのリダイレクトは
+  # 剥がして残りを通常判定に回す。それ以外・変数展開ありのリダイレクトは
   # ここでマッチせず、後段の has_unsafe_metachar が > を検出して unsafe にする。
+  # why scratchpad も通す: macOS の /tmp は /private/tmp へのリンクなので、既に通している /tmp/ 配下の
+  #   一部にすぎない。Claude は一時ファイルを scratchpad に置くよう指示されていて、実パスで書くとこの形になる。
   case "$seg" in
     'gh api '*'>'*)
       # why リダイレクト先の許可文字を制限: 以前は [^[:space:]]+ で任意文字を
       # 受けていたため `> /tmp/$(id).json` のようなコマンド置換がリダイレクト先
       # に紛れ込んでも剥がされて後段の has_unsafe_metachar に届かず ALLOW された
       # (finding #0)。英数字・.・/ ・_・- だけに絞ることで $ ` ( ) 等を構造的に排除する。
-      if [[ "$seg" =~ ^(gh\ api\ [^\>]*[^\>[:space:]])[[:space:]]*'>''>'?[[:space:]]*(/tmp/[A-Za-z0-9._/-]+)$ ]] \
+      if [[ "$seg" =~ ^(gh\ api\ [^\>]*[^\>[:space:]])[[:space:]]*'>''>'?[[:space:]]*(/tmp/[A-Za-z0-9._/-]+|/private/tmp/claude-[0-9]+/[A-Za-z0-9._/-]+)$ ]] \
          && [[ "${BASH_REMATCH[2]}" != *..* ]]; then
         seg="${BASH_REMATCH[1]}"
       fi
@@ -1578,15 +1625,22 @@ _GH_API_MENTION_MAX_LINES=5
 # why 全体を 1 回だけ正規化して元の行と並べて読む: 行ごとに正規化するとプロセス起動が行数分かかり、
 # api を含む行が 200 行ある heredoc で確認ダイアログが 1.7 秒遅れた。素の行に api を含むかで先に
 # 絞る方式は `gh a\pi` / `gh "a"pi` を取りこぼす。正規化は行数を変えないので行番号で対応が取れる。
+# 複数行のコマンドでは行末に行番号を添える (ダイアログのコマンド全文と突き合わせやすくする)。
 _gh_api_mention_lines() {
-  local line a b base n=0 more=0
+  local line a b base n=0 more=0 ln=0 multi=0
   base="$(_mention_base "$1")"
+  [[ "$1" == *$'\n'* ]] && multi=1
   while IFS= read -r line <&3 && IFS= read -r a <&4 && IFS= read -r b <&5; do
+    ln=$((ln+1))
     [[ "$a" =~ $_GH_API_MENTION_RE || "$b" =~ $_GH_API_MENTION_RE ]] || continue
     if [ "$n" -ge "$_GH_API_MENTION_MAX_LINES" ]; then
       more=$((more+1)); continue
     fi
-    printf '  %s\n' "$(_clip "$(trim "$line")" 120)"
+    if [ "$multi" = 1 ]; then
+      printf '  %s  (%d 行目)\n' "$(_clip "$(trim "$line")" 120)" "$ln"
+    else
+      printf '  %s\n' "$(_clip "$(trim "$line")" 120)"
+    fi
     n=$((n+1))
   done 3< <(printf '%s\n' "$1") \
        4< <(printf '%s\n' "$base" | _mention_drop) \
@@ -1665,24 +1719,39 @@ emit_passthrough() {
 }
 
 main() {
-  local out event tool cmd res
+  local out event tool sid cmd res marker
   # 不正 JSON / command 欠落では判定せず静的ルールに委ねる（set -e で落とさない）。
   # why jq を 1 回にまとめる: PreToolUse では全 Bash 呼び出しで起動するので、起動回数がそのまま遅延になる
   # 末尾の "." は番兵。$(...) が末尾の改行を削ると、command が空のとき行数が崩れて
   # event / tool の値が command にずれるので、必ず最後の行が存在する形にする。
-  # cwd は command より前に置き、改行を消す (1 行に収める。消して別のパスになれば照会が外れて確認に倒れる)
-  out="$(jq -r '(.hook_event_name // "" | tostring), (.tool_name // "" | tostring), (.cwd // "" | tostring | gsub("[\r\n]"; "")), ((.tool_input.command // "" | tostring) + ".")' 2>/dev/null)" \
+  # cwd・session_id は command より前に置き、改行を消す (1 行に収める。消して別のパスになれば照会が外れて確認に倒れる)
+  out="$(jq -r '(.hook_event_name // "" | tostring), (.tool_name // "" | tostring), (.cwd // "" | tostring | gsub("[\r\n]"; "")), (.session_id // "" | tostring | gsub("[\r\n]"; "")), ((.tool_input.command // "" | tostring) + ".")' 2>/dev/null)" \
     || { emit_passthrough; return; }
   event="${out%%$'\n'*}"; out="${out#*$'\n'}"
   tool="${out%%$'\n'*}"; out="${out#*$'\n'}"
-  GW_CWD="${out%%$'\n'*}"; cmd="${out#*$'\n'}"; cmd="${cmd%.}"
+  GW_CWD="${out%%$'\n'*}"; out="${out#*$'\n'}"
+  sid="${out%%$'\n'*}"; cmd="${out#*$'\n'}"; cmd="${cmd%.}"
   [ -z "$cmd" ] && { emit_passthrough; return; }
   if [ "$event" = 'PreToolUse' ]; then
     # matcher を外れた呼び出しでも誤判定しないよう tool_name も確かめる
     [ "$tool" = 'Bash' ] || { emit_passthrough; return; }
     res="$(pretool_decision "$cmd")"
     case "${res%%$'\n'*}" in
-      allow|ask) emit_pretool "${res%%$'\n'*}" "${res#*$'\n'}" ;;
+      allow) emit_pretool allow "${res#*$'\n'}" ;;
+      ask)
+        # 長い複合コマンドは、同じコマンドの 1 回目だけ ask の代わりに deny で差し戻し、
+        # 確認が要る部分を短い単独の呼び出しに分けさせる (lib/bash-safety.sh の split_gate_*)
+        # git の add / commit / push を含むなら、許可の一覧に載ったリポへの操作だけのときに限る
+        marker="$(split_gate_marker_path "$sid")" || marker=''
+        # 印のパスが無ければ claim は必ず失敗するので、git の設定を読む判定より先に見切る
+        if [ -n "$marker" ] && split_gate_wants_split "$cmd" 1 \
+           && { ! _mentions_git_write_or_glob "$cmd" || _split_git_writes_permitted "$cmd"; } \
+           && split_gate_claim "$marker" "$(split_gate_fingerprint "$cmd")"; then
+          emit_pretool deny "$(split_gate_reason "${res#*$'\n'}")"
+        else
+          emit_pretool ask "${res#*$'\n'}"
+        fi
+        ;;
       *) emit_passthrough ;;
     esac
     return
@@ -1810,6 +1879,13 @@ run_self_test() {
   assert_safe 'gh api >> /tmp 追記' 'gh api repos/foo/bar/pulls/1 >> /tmp/out.json'
   assert_safe 'gh api --jq 付き > /tmp 保存' "gh api repos/foo/bar/pulls/1 --jq '.title' > /tmp/title.txt"
   assert_safe 'gh api > /tmp サブディレクトリ' 'gh api repos/foo/bar/pulls/1 > /tmp/sub/dir/out.json'
+  # scratchpad (/private/tmp/claude-<uid>/...) への保存も /tmp と同じ扱い
+  assert_safe 'gh api > scratchpad 保存' 'gh api repos/foo/bar/pulls/1 > /private/tmp/claude-502/-Users-me-proj/0a1b-2c3d/scratchpad/out.json'
+  assert_safe 'gh api >> scratchpad 追記' 'gh api repos/foo/bar/pulls/1 >> /private/tmp/claude-502/-Users-me-proj/0a1b-2c3d/scratchpad/out.json'
+  assert_unsafe 'scratchpad 以外の /private/tmp 配下' 'gh api repos/foo/bar/pulls/1 > /private/tmp/other/out.json'
+  assert_unsafe 'claude- の後が uid でない' 'gh api repos/foo/bar/pulls/1 > /private/tmp/claude-x/out.json'
+  assert_unsafe '.. で scratchpad の外へ' 'gh api repos/foo/bar/pulls/1 > /private/tmp/claude-502/../../Users/me/.zshrc'
+  assert_unsafe 'scratchpad のパスに変数' 'gh api repos/foo/bar/pulls/1 > /private/tmp/claude-502/$S/out.json'
 
   # 2>&1 は fd 複製で副作用が無いため、単語として現れる限り読み飛ばす
   assert_safe '2>&1 単体' 'gh api repos/foo/bar/pulls/1 2>&1'
@@ -2314,6 +2390,45 @@ GET'"
   assert_main 'command 欠落' pass '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{}}'
   assert_main '不正 JSON' pass 'not json'
 
+  # 複数行のコマンドでは、該当箇所の行に行番号を添える
+  assert_reason '該当箇所の行番号' $'cat > /tmp/x.md <<\'EOF\'\nintro\ngh api -X DELETE repos/o/r\nEOF' '  gh api -X DELETE repos/o/r  (3 行目)'
+  assert_reason_lacks '1 行のコマンドには行番号を付けない' 'gh api -X DELETE repos/a/b' '行目'
+
+  # 長い複合コマンドは、同じコマンドの 1 回目だけ ask の代わりに deny で差し戻す (lib/bash-safety.sh の split_gate_*)
+  local sg_tmp sg_cmd sg_reason
+  sg_tmp="$(mktemp -d "${TMPDIR:-/tmp}/segment-split-XXXXXX")"
+  sg_main() {
+    jq -cn --arg c "$1" --arg s "$2" '{hook_event_name:"PreToolUse",tool_name:"Bash",tool_input:{command:$c},session_id:$s}' \
+      | TMPDIR="$sg_tmp" main | jq -r ".hookSpecificOutput.${3:-permissionDecision} // \"pass\""
+  }
+  assert_sg() {
+    if [ "$2" = "$3" ]; then
+      printf 'ok  : split %s\n' "$1"
+    else
+      printf 'FAIL: split %s  -- expected %s, got %s\n' "$1" "$3" "$2"
+      fail=1
+    fi
+  }
+  sg_cmd=$'echo start\ngh api -X DELETE repos/a/b\necho done'
+  assert_sg '長い複合コマンドの 1 回目は deny' "$(sg_main "$sg_cmd" s1)" deny
+  assert_sg 'そのまま出し直すと ask' "$(sg_main "$sg_cmd" s1)" ask
+  assert_sg '別セッションでは 1 回目として deny' "$(sg_main "$sg_cmd" s2)" deny
+  assert_sg '案内どおり分けた形は差し戻さず ask' "$(sg_main 'gh api -X DELETE repos/a/b' s1)" ask
+  assert_sg 'session_id が無ければ差し戻さず ask' "$(sg_main "$sg_cmd" '')" ask
+  # cwd は呼び出しをまたいで残らないことがあるので、cd を含むコマンドは分けさせない
+  assert_sg 'cd を含む複合コマンドは差し戻さず ask' \
+    "$(sg_main $'cd /opt/other\nbash ./.claude/skills/x/run.sh\ngh api -X DELETE repos/a/b' s1)" ask
+  assert_sg '読み取りの複合コマンドは allow のまま' "$(sg_main $'gh api repos/a/b\necho done' s1)" allow
+  # サブコマンドの位置の glob (展開後に push になりうる) も git の書き込みとして扱い、一覧を確かめられなければ分けさせない
+  assert_sg 'サブコマンドの位置の glob を含めば差し戻さず ask' \
+    "$(sg_main $'echo start\ngh api -X DELETE repos/a/b\ngit p?sh' s1)" ask
+  assert_sg '長いパイプラインは 1 単位なので差し戻さず ask' \
+    "$(sg_main "gh api graphql -f query='mutation { addReaction(input:{subjectId:\"x\",content:HOORAY}) { clientMutationId } }' | jq -r '.data' | head -5" s1)" ask
+  sg_reason="$(sg_main "$sg_cmd" s3 permissionDecisionReason)"
+  assert_sg '差し戻しの理由に出し直し方と確認の理由' \
+    "$([[ "$sg_reason" == *'出し直し方'* && "$sg_reason" == *'(DELETE)'* && "$sg_reason" == *'(2 行目)'* ]] && echo ok)" ok
+  rm -rf "$sg_tmp"
+
   # ---- git の書き込み (許可の一覧) ----
   # リモートの URL からリポの識別子を作る (純粋変換)
   assert_identity() {
@@ -2628,6 +2743,37 @@ GET'"
   assert_main 'gw: cwd が一覧外' ask "$(jq -cn --arg c "$gw_tmp/work" '{hook_event_name:"PreToolUse",tool_name:"Bash",cwd:$c,tool_input:{command:"git push"}}')"
   assert_main 'gw: cwd なし' ask '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git push"}}'
   assert_main 'gw: PermissionRequest も同じ判定' allow "$(jq -cn --arg c "$gw_tmp/mine" '{hook_event_name:"PermissionRequest",tool_name:"Bash",cwd:$c,tool_input:{command:"git add -A"}}')"
+
+  # 差し戻して分けさせるのは、git の書き込みがすべて一覧に載ったリポへの操作のときだけ
+  # (一覧外のリポで分けさせると、1 回だった確認が add・commit・push の 3 回になる)
+  local gw_flow
+  gw_flow=$'git add -A\ngit commit -m "$(cat <<\'EOF\'\nmsg\nEOF\n)"\ngit push'
+  assert_gw_split() {
+    local label="$1" want="$2" cmd="$3" got
+    if _split_git_writes_permitted "$cmd"; then got=split; else got=ask; fi
+    assert_sg "gw: $label" "$got" "$want"
+  }
+  GW_CWD="$gw_tmp/mine"
+  assert_gw_split '一覧内のリポの add・commit・push' split "$gw_flow"
+  assert_gw_split '一覧内でも変数の代入が前にある' ask $'S=/tmp/x\ngit add -A\ngit commit -m x'
+  assert_gw_split '一覧内でも checkout が前にある' ask $'git checkout -b x\ngit push'
+  assert_gw_split '-C で一覧外のリポが混ざる' ask "git add -A"$'\n'"git -C $gw_tmp/work push"
+  assert_gw_split '-C が相対パス' ask $'git -C work add -A\necho x'
+  assert_gw_split '決まった形でない書き込み' ask $'bash -c \'git push\'\necho x'
+  assert_gw_split 'push の行き先が一覧外のリモート' ask $'git add -A\ngit push other main'
+  assert_gw_split 'push の行き先が URL' ask $'git add -A\ngit push https://github.com/me/mine.git HEAD'
+  assert_gw_split 'push の強制は分けても確認' ask $'git add -A\ngit push --force'
+  PRETOOL_MAX_CHARS=10 assert_gw_split '長さの上限を超えたら読まない' ask "$gw_flow"
+  GW_CWD="$gw_tmp/work"
+  assert_gw_split '一覧外のリポ' ask "$gw_flow"
+  assert_gw_split 'cwd の既定は一覧外でも push の行き先のリモートが一覧内' split $'echo x\ngit push mine main'
+  assert_gw_split 'cwd が一覧外でも -C で一覧内' split "git -C $gw_tmp/mine add -A"$'\n'"git -C $gw_tmp/mine push"
+  gw_sg() {
+    jq -cn --arg c "$1" --arg d "$2" --arg s "$3" '{hook_event_name:"PreToolUse",tool_name:"Bash",cwd:$d,tool_input:{command:$c},session_id:$s}' \
+      | TMPDIR="$gw_tmp" main | jq -r '.hookSpecificOutput.permissionDecision // "pass"'
+  }
+  assert_sg 'gw: 一覧内のリポの commit の流れは差し戻す' "$(gw_sg "$gw_flow" "$gw_tmp/mine" gs1)" deny
+  assert_sg 'gw: 一覧外のリポの commit の流れは 1 回の確認のまま' "$(gw_sg "$gw_flow" "$gw_tmp/work" gs1)" ask
   rm -rf "$gw_tmp"
 
   if [ "$fail" = 0 ]; then

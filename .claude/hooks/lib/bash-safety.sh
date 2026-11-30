@@ -100,8 +100,22 @@ _is_under_dir() {
   return 1
 }
 
-# find/curl/第三者スキル実行の危険形を判定する(純粋関数)。
+# 危険形と判定したときの記録。理由を stdout に出し、理由と該当した文字列をグローバルに残す。
+# why グローバルにも残す: escalate-unsafe-bash.sh は確認の理由文に該当箇所を添えるため、
+# 理由と一緒に「コマンドのどの文字列が当たったか」が要る。stdout だけだとサブシェル越しに
+# 1 つの値しか受け取れない。呼び出し側はサブシェルにせず `has_dangerous_shape "$cmd" >/dev/null` で呼ぶ。
+# $3 に 1 を渡すと、長い複合コマンドでも差し戻して分けさせない (DANGER_NO_SPLIT。split_gate_* の説明参照)。
+_danger() {
+  DANGER_REASON="$1"
+  DANGER_NEEDLE="$2"
+  DANGER_NO_SPLIT="${3:-0}"
+  printf '%s' "$1"
+}
+
+# find/curl/第三者スキル実行の危険形を判定する。
 # 危険なら理由を stdout に出して 0、安全なら 1 を返す。
+# 結果を DANGER_* グローバルにも書くので純粋関数ではない (_danger の説明参照)。
+# 0 のときは DANGER_REASON (理由) と DANGER_NEEDLE (コマンド中で当たった文字列) も設定する。
 # $2 / $3 (省略可) に dotfiles のスキルディレクトリ (project 用 / 配布用) の
 # 絶対パスを渡す。省略時は本ライブラリが導出した DOTFILES_SKILLS_DIR /
 # DOTFILES_SKILLS_GLOBAL_DIR を使う。$2 に空文字を明示すれば第三者スキル判定
@@ -111,6 +125,9 @@ has_dangerous_shape() {
   local skills_global_dir="${3-$DOTFILES_SKILLS_GLOBAL_DIR}"
   [ -n "$skills_dir" ] || skills_global_dir=""
   local has_find=0 has_curl=0 has_shell=0
+  DANGER_REASON=''
+  DANGER_NEEDLE=''
+  DANGER_NO_SPLIT=0
 
   [[ "$cmd" =~ (^|[[:space:]])find[[:space:]] ]] && has_find=1
   [[ "$cmd" =~ (^|[[:space:]])curl[[:space:]] ]] && has_curl=1
@@ -141,7 +158,7 @@ has_dangerous_shape() {
     for t in "${toks[@]}"; do
       case "$t" in
         -exec|-execdir|-ok|-okdir|-delete)
-          printf 'find に %s: 任意コマンド実行/削除の可能性' "$t"
+          _danger "find に ${t}: 任意コマンド実行/削除の可能性" "$t"
           return 0
           ;;
       esac
@@ -155,7 +172,7 @@ has_dangerous_shape() {
         http://127.0.0.1|http://127.0.0.1/*|http://127.0.0.1:*|https://127.0.0.1|https://127.0.0.1/*|https://127.0.0.1:*)
           : ;;
         http://*|https://*)
-          printf 'curl の宛先が 127.0.0.1 以外: %s' "$t"
+          _danger "curl の宛先が 127.0.0.1 以外: ${t}" "$t"
           return 0
           ;;
       esac
@@ -180,13 +197,15 @@ has_dangerous_shape() {
         */.claude/skills/*)
           local real
           if [ "$has_cd" = 1 ] && [ "${t#/}" = "$t" ]; then
-            printf 'cd を含むコマンド内の相対パススキル実行 (実体を解決できない): %s' "$t"
+            # 差し戻して分けさせない: 同じコマンドに cd があるから成り立つ判定なので、cd と分けると
+            # 相対パスの解決先が hook と実行時でずれる形に戻る (rules/hook-permission.md)
+            _danger "cd を含むコマンド内の相対パススキル実行 (実体を解決できない): ${t}" "$t" 1
             return 0
           fi
           real="$(readlink -f "$t" 2>/dev/null || printf '%s' "$t")"
           if ! _is_under_dir "$real" "$skills_dir" \
              && ! _is_under_dir "$real" "$skills_global_dir"; then
-            printf '第三者スキルスクリプトの実行: %s' "$t"
+            _danger "第三者スキルスクリプトの実行: ${t}" "$t"
             return 0
           fi
           ;;
@@ -198,7 +217,7 @@ has_dangerous_shape() {
 }
 
 # git の書き込み・コマンド実行オプションを含むなら理由を stdout に出して 0、
-# 含まなければ 1 を返す(純粋関数)。
+# 含まなければ 1 を返す。当たったときは _danger で DANGER_* グローバルにも書く (純粋関数ではない)。
 #
 # why トークン化しない: tokenize_quoted は 1 文字ずつ回すので、git に触れる
 #   大きなヒアドキュメント (2.5 万字) で 9 秒かかった。この hook は全 Bash 呼び出しで
@@ -224,11 +243,11 @@ _git_dangerous_opt() {
   s="${cmd//[\"\'\\\`]/}"
   [[ "$s" == *git* ]] || return 1
   if [[ "$s" =~ --($_GIT_DANGEROUS_OPT_ALT)([^A-Za-z-]|$) ]]; then
-    printf 'git の危険なオプション: --%s (ファイル書き込み / コマンド実行の可能性)' "${BASH_REMATCH[1]}"
+    _danger "git の危険なオプション: --${BASH_REMATCH[1]} (ファイル書き込み / コマンド実行の可能性)" "--${BASH_REMATCH[1]}"
     return 0
   fi
   if [[ "$s" =~ $_GIT_OPT_EXPANSION_RE ]]; then
-    printf 'git のオプションをシェル展開で組み立てている可能性: %s' "${BASH_REMATCH[0]}"
+    _danger "git のオプションをシェル展開で組み立てている可能性: ${BASH_REMATCH[0]}" "${BASH_REMATCH[0]}"
     return 0
   fi
   return 1
@@ -347,6 +366,146 @@ split_with_separator() {
   done
   pending="other"
   _emit_rec
+}
+
+# ---- 長い複合コマンドの差し戻し (escalate-unsafe-bash.sh / segment-allow.sh 共有) ----
+#
+# 確認 (ask) になるコマンドが長い複合コマンドだと、確認ダイアログのどこに確認の理由があるのかを
+# ユーザが見つけにくい。そこで ask の代わりに deny を返し、確認が要る部分だけを短い単独の呼び出しに
+# 分けて出し直すようモデルに伝える。ダイアログには短いコマンドだけが出る。
+# 同じコマンドを 2 回目に受けたら差し戻さずに ask にする。分けられない形 (ヒアドキュメントの中身が
+# 当たった等) でも、そのまま出し直せば確認に回るので、差し戻しが繰り返されない。
+
+# 1 行でこの字数以下なら、区切りがあっても差し戻さない (ダイアログでそのまま読める)
+SPLIT_GATE_SHORT_CHARS=120
+# 区切りを数える長さの上限。超えたら数えずに差し戻す (この長さを超えるコマンドは、それだけで読みにくい)。
+# why bash 3.2 だけ小さく: split_with_separator は 1 文字ずつ回すので、bash 3.2 では長さの 2 乗で遅くなる
+# (segment-allow.sh の PRETOOL_MAX_CHARS と同じ理由・同じ値)
+if [ "${BASH_VERSINFO[0]}" -ge 4 ]; then
+  SPLIT_GATE_COUNT_MAX_CHARS="${SPLIT_GATE_COUNT_MAX_CHARS:-8000}"
+else
+  SPLIT_GATE_COUNT_MAX_CHARS="${SPLIT_GATE_COUNT_MAX_CHARS:-2000}"
+fi
+
+# 純粋判定: ask になるコマンドを差し戻して分けさせる形なら 0、そのまま確認に回すなら 1。
+# パイプ以外の区切り (; && || & 改行) で 2 つ以上に分かれるときに差し戻す。
+# $2 に 1 を渡すと、git の add / commit / push を含むコマンドも差し戻す (下の why を参照)。
+# why パイプラインは 1 単位: 当たったコマンドが `| grep … | head` のように出力の加工を連れていても、
+#   それごと 1 つの呼び出しにすれば該当箇所は 1 行で読める。パイプで分けさせると、分けた形がまた
+#   差し戻され、出力を一時ファイルに置く書き換えまで要る。
+# why cd / pushd を含むコマンドは差し戻さない: cwd は呼び出しをまたいで持ち越されないことがある
+#   (作業ディレクトリの外への cd は次の呼び出しに残らない)。`cd /別のリポ` と `git add .` を別の呼び出しに
+#   分けると、git add は元の cwd のリポで走り、そこが許可の一覧にあれば確認なしで通る。
+#   cd + 相対パスのスキル実行 (DANGER_NO_SPLIT) も同じ理由で、どの判定が先に当たったか・どちらの hook が
+#   ask にしたかに関係なくここで止める。語として現れれば (ヒアドキュメントの中でも) 差し戻さず確認に倒す。
+#   popd も cwd を変えるので同じ扱い。
+# why git の add / commit / push を含むコマンドは、$2 に 1 が渡されたときだけ差し戻す: 分けた add・commit・push は
+#   1 つずつ判定し直される。許可の一覧に載ったリポなら確認なしで通るので分けるほど確認が減るが、載っていない
+#   リポでは 1 回だった確認が最大 3 回に増えるだけ。一覧に載っているかは segment-allow.sh しか知らないので、
+#   そちらが確かめて 1 を渡す (escalate-unsafe-bash.sh は渡さない)。語の並びは粗く見て、差し戻さない側に倒す。
+# why クォート・バックスラッシュ・バッククォートを消してから見る: bash は `"cd"` / `\cd` / `"git" add` / `g\it push` を
+#   cd・git として実行する。消さないと語の前後の記号で境界が外れ、cd や git の書き込みを含むのに差し戻す。
+#   git は大小文字も問わない (macOS の既定の APFS は大小文字を区別しないので `GIT push` で git が起動する)。
+#   glob で書いた git (`g?t push`) と、サブコマンドの位置の glob (`git p?sh`) も書き込みとみなす
+#   (segment-allow.sh の _GW_WORD_RE / _GIT_GLOB_SUB_RE と同じ扱い。展開後に push になりうる)。
+_SPLIT_GATE_CD_RE='(^|[^A-Za-z0-9_.-])(cd|pushd|popd)([^A-Za-z0-9_.-]|$)'
+_SPLIT_GATE_GIT_WRITE_RE=$'(^|[^A-Za-z0-9_.-])[Gg?*][Ii?*][Tt?*]([[:space:]][^;&|\n]*)?[[:space:]](add|commit|push|[]A-Za-z0-9_.*?[-]*[][*?][]A-Za-z0-9_.*?[-]*)([^A-Za-z0-9_-]|$)'
+split_gate_wants_split() {
+  local cmd="$1" git_write_ok="${2:-0}" n=0 rec bare
+  if [[ "$cmd" != *$'\n'* ]] && [ "${#cmd}" -le "$SPLIT_GATE_SHORT_CHARS" ]; then
+    return 1
+  fi
+  # why tr: bash 3.2 の ${s//…} は長い文字列で極端に遅い (rules/hook-permission.md)
+  bare="$(printf '%s' "$cmd" | LC_ALL=C tr -d "\"'\\\\\`")"
+  [[ "$bare" =~ $_SPLIT_GATE_CD_RE ]] && return 1
+  if [ "$git_write_ok" != 1 ] && [[ "$bare" =~ $_SPLIT_GATE_GIT_WRITE_RE ]]; then
+    return 1
+  fi
+  [ "${#cmd}" -gt "$SPLIT_GATE_COUNT_MAX_CHARS" ] && return 0
+  while IFS= read -r -d '' rec; do
+    # `cmd &>file` は split_with_separator が & を区切りと読み、`>file` を別の要素にする。
+    # リダイレクトの残りで別のコマンドではないので数えない (数えると 1 つのコマンドを差し戻す)
+    case "${rec#*$'\t'}" in '>'*) continue ;; esac
+    [ "${rec%%$'\t'*}" = pipe ] || n=$((n + 1))
+  done < <(split_with_separator "$cmd")
+  [ "$n" -ge 2 ]
+}
+
+# 純粋変換: 差し戻したコマンドの印を並べるファイルのパス。$2 は一時ディレクトリ (省略時は TMPDIR)。
+# session_id はそのままパスに埋めるので、想定外の形なら 1 を返す (呼び出し側は差し戻さずに ask に倒す)。
+split_gate_marker_path() {
+  local sid="$1" tmp="${2:-${TMPDIR:-/tmp}}"
+  case "$sid" in
+    ''|*[!A-Za-z0-9_-]*) return 1 ;;
+  esac
+  printf '%s/claude-split-gate/%s' "${tmp%/}" "$sid"
+}
+
+# 純粋変換: コマンドの指紋 (CRC とバイト数)。印のファイルに 1 行ずつ並べる。
+# 衝突しても「差し戻し済み」と読んで ask に倒れるだけ。
+split_gate_fingerprint() {
+  printf '%s' "$1" | cksum | awk '{print $1 "-" $2}'
+}
+
+# 同じ指紋をまだ差し戻していなければ、印を足して 0 を返す。差し戻し済み、または印を置けなければ 1。
+# why 印を置けないときは差し戻さない: 2 回目を見分けられず、同じコマンドを差し戻し続けてしまう。
+split_gate_claim() {
+  local marker="$1" fp="$2"
+  [ -n "$marker" ] || return 1
+  grep -qxF -- "$fp" "$marker" 2>/dev/null && return 1
+  mkdir -p "${marker%/*}" 2>/dev/null || return 1
+  printf '%s\n' "$fp" >> "$marker" 2>/dev/null || return 1
+}
+
+# 純粋変換: 差し戻しの理由文 (deny の理由はモデルにだけ渡る)。$1 は ask にしたときの理由文。
+# why 確認を避ける書き換えを止める: 目的は確認する部分を短くすることで、確認を無くすことではない。
+#   特にヒアドキュメントの中身をスクリプトファイルへ移すと、hook がコマンドの字面で見ていた危険形
+#   (curl の外部宛て・git の --output 等) が見えなくなる。
+split_gate_reason() {
+  printf '%s\n\n%s\n%s\n\n%s' \
+    '確認が要る部分を含む長い複合コマンドです。このまま確認ダイアログに出すと、確認の理由になった部分をユーザが見つけにくいので差し戻しました。' \
+    '確認の理由:' \
+    "$1" \
+    '出し直し方:
+- 確認が要る部分だけを 1 つの短い Bash 呼び出しにし、ほかの処理は別の呼び出しに分ける
+- 分けた呼び出しでは、シェル変数 ($S など) やコマンド置換 ($(...)) を使わず、パスや値を実際の文字列で書く
+- 確認そのものを避ける書き換え (別のコマンドへの置き換え、スクリプトファイルへの移し替え) はしない。目的は確認する部分を短くすること
+- 分けられないとき (ヒアドキュメントの中身が当たった等) は、同じコマンドをそのまま出し直す。2 回目は差し戻さずに確認へ回す'
+}
+
+# 純粋変換: cmd の中で needle が現れる箇所を「該当箇所 (N 行目): …前【needle】後…」の 1 行にする。
+# 直後が語の文字 (英数字・_・-) でない最初の箇所を示し、そういう箇所が無ければ最初に現れる箇所を示す。
+# 1 行だけのコマンドでは行番号を省く。needle が空、または cmd に現れなければ 1 を返す。
+# why 位置を示す: 理由に `--output` とだけ書いても、長いコマンドのどこにあるかは探さないと分からない。
+#   確認ダイアログでは ANSI の色が付かないので、前後の文脈ごと抜き出して括弧で囲む。
+# why 直後が語の文字でない箇所を優先: `--output` は `--output-indicator-new` の中にも、`-exec` は `-executable` の
+#   中にも現れる。最初の部分一致を示すと無害な箇所を指し、ユーザが確認の理由を見誤って承認しうる。
+EXCERPT_WIDTH=40
+excerpt_around() {
+  local cmd="$1" needle="$2" w="${3:-$EXCERPT_WIDTH}" pre rest before after where='' scan p nx off=0
+  [ -n "$needle" ] || return 1
+  [[ "$cmd" == *"$needle"* ]] || return 1
+  pre="${cmd%%"$needle"*}"
+  scan="$cmd"
+  while [[ "$scan" == *"$needle"* ]]; do
+    p="${scan%%"$needle"*}"
+    nx="${scan:$(( ${#p} + ${#needle} )):1}"
+    if ! [[ "$nx" =~ [A-Za-z0-9_-] ]]; then
+      pre="${cmd:0:$(( off + ${#p} ))}"
+      break
+    fi
+    off=$(( off + ${#p} + ${#needle} ))
+    scan="${scan:$(( ${#p} + ${#needle} ))}"
+  done
+  rest="${cmd:$(( ${#pre} + ${#needle} ))}"
+  if [[ "$cmd" == *$'\n'* ]]; then
+    where=" ($(( $(printf '%s' "$pre" | tr -cd '\n' | wc -c) + 1 )) 行目)"
+  fi
+  before="${pre##*$'\n'}"
+  after="${rest%%$'\n'*}"
+  if [ "${#before}" -gt "$w" ]; then before="…${before:$(( ${#before} - w ))}"; fi
+  if [ "${#after}" -gt "$w" ]; then after="${after:0:$w}…"; fi
+  printf '該当箇所%s: %s【%s】%s' "$where" "$before" "$needle" "$after"
 }
 
 # ---- scratchpad 配下限定の rm 判定 (scratchpad-rm-allow.sh / rm-to-trash.sh 共有) ----

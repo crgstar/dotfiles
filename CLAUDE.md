@@ -40,9 +40,15 @@ setup.sh は環境 (`home`/`work`) を指定すると、以下の設定をそれ
 - `ghostty/config.local/<env>` — 環境別の追加設定
 - 両方が揃うと setup.sh が結合して `ghostty/config.merged` に書き出し、`~/.config/ghostty/config` にシンボリックリンク。`config.local/<env>` が無ければ `ghostty/config` を直接リンク
 
+### cmux の設定
+
+- マージせず、`cmux/cmux.json` → `~/.config/cmux/cmux.json`、`cmux/config.ghostty` → `~/Library/Application Support/com.cmuxterm.app/config.ghostty` にそのままリンク。cmux 自身の書き込み (`cmux config set` 等) もリンク先の dotfiles に入る
+- cmux の中のターミナルでは、`cmux/config.ghostty` の値が Ghostty config より優先される（文字サイズはこちらで決まる）
+- cmux の設定画面の変更は plist に入って dotfiles に残らず、`cmux.json` にある項目は設定画面の値より優先される。設定は `cmux.json` 側で変える。plist にしか無い項目（使うサイドバーの選択等）は同期していない
+
 ### MCP サーバー設定
 
-- `.claude/settings.local/<env>.json` の `mcpServers` を、setup.sh が jq で `~/.claude.json` の `mcpServers` に直接マージする（他の3つと異なりシンボリックリンクではなく `~/.claude.json` そのものを上書き。conflict 確認ダイアログもなし）
+- `.claude/settings.local/<env>.json` の `mcpServers` を、setup.sh が jq で `~/.claude.json` の `mcpServers` に直接マージする（他と異なりシンボリックリンクではなく `~/.claude.json` そのものを上書き。conflict 確認ダイアログもなし）
 - マージはサーバ単位の**置換**（jq の `+`）。dotfiles 側のエントリが唯一の正で、そこから消したフィールドは `~/.claude.json` からも消える。再帰マージ（`*`）だとキーを足せても消せず、削除したはずの設定が残り続けるため
 - `.claude/mcp/` 配下のスクリプトは `~/.claude/mcp/` にリンクされる。トークン等を環境変数ではなく接続時に生成する `headersHelper` や、秘密を Keychain から読んで stdio サーバーを起動するラッパー（`backlog-mcp.sh`）の実体を置く場所（環境変数だと Claude Code が起動する全子プロセスへ配られ、`env` の出力からモデルのコンテキストへ流入しうる）
 

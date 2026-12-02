@@ -1,0 +1,50 @@
+{
+  "$schema": "https://raw.githubusercontent.com/manaflow-ai/cmux/main/web/data/cmux.schema.json",
+  "schemaVersion": 1,
+  "automation": {
+    "socketControlMode": "automation"
+  },
+  "app": {
+    "appearance": "dark",
+    "appIcon": "automatic",
+    "focusPaneOnFirstClick": true,
+    "menuBarOnly": false,
+    "minimalMode": false,
+    "reorderOnNotification": false,
+    "warnBeforeClosingTab": false,
+    "warnBeforeQuit": false,
+    "confirmQuit": "never"
+  },
+  "browser": {
+    "openTerminalLinksInCmuxBrowser": false,
+    "theme": "system"
+  },
+  "customSidebars": {
+    "beta": {
+      "enabled": true
+    }
+  },
+  "sidebar": {
+    "branchVerticalLayout": true,
+    "hideAllDetails": false,
+    "openPullRequestLinksInCmuxBrowser": false,
+    "pathLastSegmentOnly": true,
+    "showBranchDirectory": true,
+    "showLog": true,
+    "showNotificationMessage": false,
+    "showPorts": true,
+    "showProgress": true,
+    "showPullRequests": true,
+    "showWorkspaceDescription": true,
+    "stackBranchDirectory": false,
+    "activeTabIndicatorStyle": "leftRail"
+  },
+  "sidebarAppearance": {
+    "matchTerminalBackground": false,
+    "tintColor": "#000000",
+    "tintOpacity": 0.18
+  },
+  "workspaceColors": {
+    "indicatorStyle": "leftRail"
+  }
+}

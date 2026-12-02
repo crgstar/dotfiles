@@ -19,6 +19,7 @@ TARGETS=(
   "hooks:permission 系 hook スクリプトのリンク"
   "statusline:statusLine ラッパ・ccstatusline の表示設定・キャッシュ寿命ゲージのリンク"
   "reflect:reflect 無人実行 (SessionEnd hook + launchd 夜間ドライバ)"
+  "cmux-config:cmux の設定 (cmux/cmux.json と cmux 専用の Ghostty 設定 cmux/config.ghostty) のリンク (cmux-pill の前)"
   "cmux-pill:cmux のサイドバーピル塗り替え常駐 (launchd)"
   "cmux-sidebars:cmux の自作サイドバー (cmux/sidebars/my-btop.js) を ~/.config/cmux/sidebars へ"
   "karabiner:Karabiner-Elements のルール (karabiner/rules/*.json) を karabiner.json へ差し込む"
@@ -26,9 +27,9 @@ TARGETS=(
   "mcp:mcp/ 配下のヘルパーをリンクし、settings.local/<env>.json の mcpServers を ~/.claude.json へマージ"
 )
 
-# why: launchd (~/Library/LaunchAgents) 前提で Linux では動かないターゲット。
-#      TARGETS に launchd 前提のものを足したら、ここにも足すこと (足し忘れると Linux で launchctl が失敗する)。
-MACOS_ONLY_TARGETS=" reflect cmux-pill "
+# why: launchd や ~/Library 配下のパスを前提にするターゲット。
+#      TARGETS に macOS 前提のものを足したら、ここにも足すこと (足し忘れると Linux の全実行で macOS 専用の処理が走る)
+MACOS_ONLY_TARGETS=" reflect cmux-config cmux-pill "
 
 usage() {
   cat <<'EOF'
@@ -1108,6 +1109,36 @@ target_cmux_pill() {
   else
     echo "警告: com.crgstar.cmux-pill の launchctl bootstrap に失敗しました"
   fi
+}
+
+# why リンクにできる: cmux は cmux.json と config.ghostty を書き換えるとき、リンク先のファイルへ書き込み、
+#      リンク自体は残す (cmux 0.65.2 で確認)。karabiner.json と違い、アプリの書き戻しでリンクが切れない
+# why 設定は設定画面ではなく cmux.json に書く: 設定画面の変更は plist (UserDefaults) に入り、dotfiles に
+#      残らない。cmux.json の値は設定画面の値より優先される
+target_cmux_config() {
+  local config="$HOME/.config/cmux/cmux.json"
+  # why cmux が無ければリンクしない: cmux-pill と同じく、cmux 未導入のマシンで socket の制限だけを緩めない
+  if ! command -v cmux >/dev/null 2>&1 \
+     && [ ! -x "/Applications/cmux.app/Contents/Resources/bin/cmux" ]; then
+    echo "スキップ: cmux CLI が無いため cmux の設定はリンクしません (cmux を入れてから再実行してください)"
+    return
+  fi
+  # why リンクの前に警告する: リンクすると socketControlMode が "automation" になり、後に走る cmux-pill の
+  #      cmux_enable_automation_socket は、値が "automation" なら何も出力せずに戻る。リンク後は警告を出せない
+  # why 今の値で判定する: 既に "automation" なら (リンク済み・cmux-pill が設定済み) リンクしても緩まない
+  if [ "$(cmux_read_socket_mode "$DOTFILES_DIR/cmux/cmux.json")" = "automation" ] \
+     && [ "$(cmux_read_socket_mode "$config")" != "automation" ]; then
+    echo ""
+    echo "警告: dotfiles の cmux.json は automation.socketControlMode を 'automation' にしています。"
+    echo "      リンクすると cmux の socket 接続制限が既定 (cmuxOnly) から緩み、同じ macOS ユーザーで"
+    echo "      動く任意のプロセスが cmux を操作できるようになります (cmux-pill-watcher に必要)。"
+    echo "      緩めたくない場合は $DOTFILES_DIR/cmux/cmux.json から automation を消し、"
+    echo "      以後は --only で cmux-pill を外して実行してください (cmux-pill は automation が無いと書き足します)"
+    echo ""
+  fi
+  link_file "$DOTFILES_DIR/cmux/cmux.json" "$config"
+  link_file "$DOTFILES_DIR/cmux/config.ghostty" \
+    "$HOME/Library/Application Support/com.cmuxterm.app/config.ghostty"
 }
 
 # why ファイル単位でリンクする: ~/.config/cmux/sidebars には cmux がテンプレートを入れるので、

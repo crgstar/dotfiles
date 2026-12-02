@@ -827,6 +827,8 @@ target_hooks() {
             "$HOME/.claude/hooks/rm-to-trash.sh"
   link_file "$DOTFILES_DIR/.claude/hooks/skill-listing-check.sh" \
             "$HOME/.claude/hooks/skill-listing-check.sh"
+  link_file "$DOTFILES_DIR/.claude/hooks/shadowed-skill-notice.sh" \
+            "$HOME/.claude/hooks/shadowed-skill-notice.sh"
 }
 
 target_statusline() {

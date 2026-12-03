@@ -810,8 +810,6 @@ target_hooks() {
     link_file "$DOTFILES_DIR/.claude/hooks/git-write-allow.private.list" \
               "$HOME/.claude/hooks/git-write-allow.private.list"
   fi
-  link_file "$DOTFILES_DIR/.claude/hooks/mcp-error-toolsearch.sh" \
-            "$HOME/.claude/hooks/mcp-error-toolsearch.sh"
   link_file "$DOTFILES_DIR/.claude/hooks/escalate-unsafe-bash.sh" \
             "$HOME/.claude/hooks/escalate-unsafe-bash.sh"
   link_file "$DOTFILES_DIR/.claude/hooks/scratchpad-rm-allow.sh" \

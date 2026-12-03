@@ -62,7 +62,7 @@ K=<keep.txt 絶対パス>
 [ -f "$B/MEMORY.md" ] || { echo "abort: バックアップが不正"; exit 1; }
 [ -s "$K" ] && grep -qx 'MEMORY.md' "$K" || { echo "abort: keep.txt が不正"; exit 1; }
 find "$M" -maxdepth 1 -name '*.md' -exec basename {} \; | grep -vxFf "$K" \
-  | while read -r f; do rm "$M/$f" && echo "removed: $f"; done
+  | while read -r f; do trash "$M/$f" && echo "removed: $f"; done
 ```
 
 4. MEMORY.md を全面再生成する。索引行の書式はシステムプロンプトのメモリ指示が正本（Phase 4 の grep は索引の行頭 `- [` とクロスリンクの `[[ ]]` に依存する）

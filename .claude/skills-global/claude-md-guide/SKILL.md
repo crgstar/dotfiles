@@ -31,7 +31,7 @@ Claude がコード・lint・標準仕様から *推測できない* 情報だ�
 - システムプロンプトに既に書かれている規範（二重指示）
 - 他の CLAUDE.md（個人グローバル ↔ プロジェクト）と重複する内容
 - 頻繁に変わる情報
-- 長い説明（`@docs/file.md` で参照する）
+- 長い説明（`docs/` に置き、読むべき場面をリンクで示す。`@docs/file.md` で取り込むと CLAUDE.md と一緒に毎回読み込まれる）
 
 具体例は [references/examples.md](references/examples.md)。
 
@@ -41,8 +41,8 @@ Claude がコード・lint・標準仕様から *推測できない* 情報だ�
 - 具体的に: 「2 スペースインデント」 > 「コードを適切にフォーマットする」
 - `IMPORTANT:` は乱用しない。2 行連続したら片方を降格 — 並べると重要度が薄れる
 - 擬似見出し（`典型パターン:` のような末尾コロン段落）は `###` / `####` に昇格
-- CLAUDE.md 自体は 300 行以下（理想 100 行）。超えたら `@docs/*.md` / `.claude/rules/*.md` に分割
-- 行数が制限内でも、*特定タスクでしか必要にならない* specialized detail（hook 仕様 / 内部 API 詳細 / 特定運用フロー等）は `.claude/rules/<topic>.md` に分離
+- CLAUDE.md 自体は 300 行以下（理想 100 行）。超えたら `paths:` 付きの `.claude/rules/*.md` やスキルに分割する
+- 行数が制限内でも、*特定タスクでしか必要にならない* specialized detail（hook 仕様 / 内部 API 詳細 / 特定運用フロー等）は `.claude/rules/<topic>.md` に分離し、frontmatter の `paths:` で読み込む場面を絞る。`paths:` の無い rules は CLAUDE.md と同じくセッション開始時に毎回読み込まれる
 
 ## ファイル階層
 

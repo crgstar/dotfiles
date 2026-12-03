@@ -1,3 +1,10 @@
+---
+paths:
+  - ".claude/hooks/**"
+  - ".claude/settings*.json"
+  - ".claude/settings.local/*.json"
+---
+
 # Claude Code の hook permission 仕様
 
 `.claude/hooks/segment-allow.sh` を始めとする permission 関連 hook の挙動と運用ルール。

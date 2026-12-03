@@ -265,6 +265,27 @@
             "command": "bash $HOME/.claude/hooks/mcp-error-toolsearch.sh"
           }
         ]
+      },
+      {
+        "matcher": "Skill",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash $HOME/.claude/hooks/memory-guide-gate.sh || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptExpansion": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash $HOME/.claude/hooks/memory-guide-gate.sh || true",
+            "timeout": 10
+          }
+        ]
       }
     ]
   },

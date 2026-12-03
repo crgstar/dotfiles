@@ -513,20 +513,25 @@ self-test: `bash .claude/hooks/pr-comment-signature.sh --self-test`
 ## memory-guide-gate.sh の差し戻し条件
 
 メモリ (`~/.claude/projects/<slug>/memory/` 配下の `*.md` と `MEMORY.md` 索引) への書き込みを、
-セッション内で最初の 1 回だけ deny し、`memory-guide` スキルの起動をモデルに促す
-PreToolUse hook。`prefer-jq-over-python.sh` と同じく、deny の理由文だけがモデルに渡る性質を使って
-人間の手を止めずに差し戻す。
+`memory-guide` スキルを起動していないセッションに限って最初の 1 回だけ deny し、起動をモデルに促す
+hook。`prefer-jq-over-python.sh` と同じく、deny の理由文だけがモデルに渡る性質を使って
+人間の手を止めずに差し戻す。PreToolUse に加えて PostToolUse (matcher `Skill`) と
+UserPromptExpansion にも登録する。
 
-**「起動済みか」は判定しない。** 検知手段がどれも取りこぼすため:
+**起動は会話ログではなく hook のイベントで知る。**
 
 - `transcript_path` の会話ログは非同期に書かれ、現在ターンの直近メッセージを含まないことがある
-  (公式明記)。grep 方式は誤 deny → 再起動 → また誤 deny のループになりうる
-- ユーザが `/memory-guide` と手で打った場合はプロンプト展開でスキル本文が載るだけで、
-  Skill ツール呼び出しが発生しない。Skill 呼び出しを見張る方式では印が付かず、
-  正しく読んでいるのに deny される
+  (公式明記)。grep 方式は誤 deny → 再起動 → また誤 deny のループになりうるので使わない
+- Skill ツールでの起動は PostToolUse (`tool_name: Skill`, `tool_input.skill: memory-guide`)、
+  ユーザが `/memory-guide` と打った起動は UserPromptExpansion (`expansion_type: slash_command`,
+  `command_name: memory-guide`) で、どちらもその場で発火する。`shadowed-skill-notice.sh` と同じ 2 イベント。
+  ここで印ファイルを置く
 
-代わりに「セッションにつき 1 回だけ立ち止まらせる」に割り切り、印ファイル
-(`${TMPDIR}/claude-memory-guide-gate/<session_id>`) の有無だけで判定する。
+印ファイル (`${TMPDIR}/claude-memory-guide-gate/<session_id>`) があれば素通しし、無ければ 1 回だけ deny して
+印を置く。起動した後の最初の書き込みは差し戻さず、どちらのイベントも発火しない経路で読んだ場合も
+差し戻しは 1 回で止まる。サブエージェントの中の起動 (hook 入力に `agent_id` がある) では印を置かない。
+hook 入力の `session_id` は親と同じなので、置くと memory-guide を読んでいない親の書き込みまで素通しになる
+(サブエージェント自身の最初の書き込みが 1 回差し戻されるだけで済む)。
 印を置けないときは素通しに倒す (追跡できない以上、恒久 deny より安全)。対象は 2 通り:
 `session_id` が想定外の形でパスを組み立てられない場合と、`mkdir` / 書き込みが失敗する場合
 (TMPDIR が消えた・別ユーザ所有・容量不足)。後者で deny を返すと次回も印が無く、

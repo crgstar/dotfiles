@@ -40,6 +40,7 @@ DONE="$STATE_DIR/done"
 HOLD="$STATE_DIR/hold"
 ATTEMPTS="$STATE_DIR/attempts"
 LOG="$STATE_DIR/run.log"
+USAGE="$STATE_DIR/usage.jsonl"
 INBOX="${REFLECT_INBOX:-$HOME/dotfiles/.local/reflect-inbox.md}"
 CLAUDE_BIN="${REFLECT_CLAUDE_BIN:-$HOME/.local/bin/claude}"
 MODEL="${REFLECT_MODEL:-sonnet}"
@@ -78,6 +79,66 @@ mkdir -p "$STATE_DIR" "$HOLD" "$(dirname "$INBOX")"
 # why stderr 出力: 一部の関数は $(...) で stdout を捕まえられるので、
 # stdout に log を混ぜると戻り値に混入する
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >&2; }
+
+# claude の JSON 出力から利用量の記録 1 行を作って stdout に返す (純粋関数)。
+# $1=記録時刻 $2=呼び出し種別 (reflect|sanitize|resanitize|regenerate) $3=終了コード $4=claude の生出力
+# why: effort・timeout・再試行の上限を測って決めるには、呼び出しごとの費用・ターン数・所要時間と、
+# 実際に動いたモデルが要る (--model sonnet は別名なので、新しい Sonnet が出ると黙って入れ替わる)
+usage_record() {
+  # why permission_denials は件数だけ: 拒否した道具の入力 (コマンドや本文) を丸ごと含むため。
+  # 出力側の modelUsage だけがキャメルケースなので、記録の名前を model_usage にそろえる
+  local line
+  line=$(jq -c --arg at "$1" --arg kind "$2" --argjson rc "$3" \
+    '{at: $at, kind: $kind, rc: $rc, subtype, is_error, stop_reason, terminal_reason,
+      api_error_status, safety_stops, permission_denials: (.permission_denials | length?),
+      num_turns, duration_ms, duration_api_ms, total_cost_usd, usage,
+      model_usage: .modelUsage}' <<<"$4" 2>/dev/null) \
+    || line=''
+  # why 空も JSON でない扱いにする: alarm で止めた回は出力が空になり、jq は空の入力に
+  # 何も出さず 0 で終わるので、終了コードだけ見ると種別も rc も無い空行を書いてしまう
+  [ -n "$line" ] || line=$(jq -cn --arg at "$1" --arg kind "$2" --argjson rc "$3" \
+    '{at: $at, kind: $kind, rc: $rc, parse: "no-json"}')
+  printf '%s\n' "$line"
+}
+
+log_usage() { # $1=呼び出し種別 $2=終了コード $3=claude の生出力。usage.jsonl に 1 行追記する (副作用)
+  usage_record "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2" "$3" >>"$USAGE"
+}
+
+# claude の JSON 出力から最終メッセージの本文 (.result) を stdout に返す (純粋関数)。$1=claude の生出力
+# JSON として読めないとき (alarm で途中終了した等) は生の出力をそのまま返し、従来どおり hold に落とす
+# why 取り出せたときだけ本文を出す: jq が先頭の値を出してから後ろのごみで失敗すると、
+# `jq ... || printf` では本文と生の出力が両方 stdout に出てしまう
+claude_result_text() {
+  local res
+  if res=$(jq -er '.result // empty' <<<"$1" 2>/dev/null); then
+    printf '%s\n' "$res"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+# claude の失敗理由を短い文で stdout に返す (純粋関数)。$1=終了コード $2=上限秒
+# why 時間切れを分ける: perl の alarm (SIGALRM) で止めた回は終了コード 142 になる。
+# ほかの失敗と同じに記録すると、上限が足りないのか claude が落ちたのかを後から区別できない
+claude_failure_cause() {
+  if [ "$1" -eq 142 ]; then printf '時間切れ (%s 秒)' "$2"; else printf 'exit=%s' "$1"; fi
+}
+
+# ヘッドレス claude を 1 回起動し、最終メッセージの本文 (.result) を stdout に返す (副作用)。
+# $1=呼び出し種別 $2=上限秒 $3=プロンプト。戻り値は claude の終了コード
+# why --output-format json: text 出力には利用量が載らない。.result は text 出力と同じ最終メッセージ。
+run_claude() {
+  local kind="$1" limit="$2" prompt="$3" raw rc
+  raw=$(cd "$REFLECT_CWD" && REFLECT_HEADLESS=1 \
+    perl -e 'alarm shift @ARGV; exec @ARGV' "$limit" \
+    "$CLAUDE_BIN" -p "$prompt" --permission-mode dontAsk --model "$MODEL" \
+    --output-format json </dev/null 2>>"$LOG")
+  rc=$?
+  log_usage "$kind" "$rc" "$raw"
+  claude_result_text "$raw"
+  return "$rc"
+}
 
 trim() { # 先頭・末尾の空白を除いた値を stdout に返す (ヘッダ値の正規化・純粋関数)
   # why 単一定義: memory/proposal のヘッダ値正規化を 1 箇所に集約する。
@@ -524,18 +585,14 @@ parse_sanitize_marker() { # stdin=claude 出力。"pass" / "flagged <理由>" / 
 }
 
 invoke_sanitize_claude() { # $1=プロンプト全文。stdout=claude 生出力 (副作用。self_test で差し替え可能)
-  (cd "$REFLECT_CWD" && REFLECT_HEADLESS=1 \
-    perl -e 'alarm shift @ARGV; exec @ARGV' "$SANITIZE_TIMEOUT_SEC" \
-    "$CLAUDE_BIN" -p "$1" --permission-mode dontAsk --model "$MODEL" </dev/null 2>>"$LOG")
+  run_claude sanitize "$SANITIZE_TIMEOUT_SEC" "$1"
 }
 
 invoke_resanitize_claude() { # $1=プロンプト全文。stdout=claude 生出力 (副作用。self_test で差し替え可能)
   # why sanitize と同じ SANITIZE_TIMEOUT を使う: 練り直しも「公開リポ行きの内容を
   # 直す」sanitize フローの一部であり、regenerate (夜間の内容作り直し) とは
   # 別のタイムアウト予算にする理由がない
-  (cd "$REFLECT_CWD" && REFLECT_HEADLESS=1 \
-    perl -e 'alarm shift @ARGV; exec @ARGV' "$SANITIZE_TIMEOUT_SEC" \
-    "$CLAUDE_BIN" -p "$1" --permission-mode dontAsk --model "$MODEL" </dev/null 2>>"$LOG")
+  run_claude resanitize "$SANITIZE_TIMEOUT_SEC" "$1"
 }
 
 resanitize_change_content() { # $1=提案ファイル $2=flagged判定の値("flagged <理由>") $3=target絶対パス。
@@ -839,9 +896,7 @@ EOF
 }
 
 invoke_regenerate_claude() { # $1=プロンプト全文。stdout=claude 生出力 (副作用。self_test で差し替え可能)
-  (cd "$REFLECT_CWD" && REFLECT_HEADLESS=1 \
-    perl -e 'alarm shift @ARGV; exec @ARGV' "$REGEN_TIMEOUT_SEC" \
-    "$CLAUDE_BIN" -p "$1" --permission-mode dontAsk --model "$MODEL" </dev/null 2>>"$LOG")
+  run_claude regenerate "$REGEN_TIMEOUT_SEC" "$1"
 }
 
 find_regenerate_proposals() { # $1=pending_dir。status: regenerate のファイルパスを1行1件 stdout に返す (読み取り専用)
@@ -1617,6 +1672,38 @@ EOF
     ng "process_proposal_block: \$HOME/.claude/CLAUDE.md の target が正規化されずに保存された ($out9)"
   fi
 
+  # --- claude_result_text ---
+  if [ "$(claude_result_text '{"type":"result","result":"本文"}')" = "本文" ]; then ok
+  else ng "claude_result_text: .result を取り出す"; fi
+  if [ "$(claude_result_text 'Error: x')" = "Error: x" ]; then ok
+  else ng "claude_result_text: JSON でなければ生の出力を返す"; fi
+  if [ -z "$(claude_result_text '')" ]; then ok
+  else ng "claude_result_text: 空の出力は空を返す"; fi
+  if [ "$(claude_result_text '{"result":null}')" = '{"result":null}' ]; then ok
+  else ng "claude_result_text: .result が無ければ生の出力を返す"; fi
+  if [ "$(claude_result_text '{"result":"本文"}
+trailing')" = '{"result":"本文"}
+trailing' ]; then ok
+  else ng "claude_result_text: 後ろにごみがあれば本文と生の出力を混ぜずに生の出力だけ返す"; fi
+
+  # --- usage_record ---
+  local ur
+  ur=$(usage_record T reflect 0 '{"subtype":"success","permission_denials":[{"tool_input":{"command":"x"}}],"modelUsage":{"m":{}}}')
+  if [ "$(jq -c '[.at,.kind,.rc,.subtype,.permission_denials,(.model_usage|keys)]' <<<"$ur")" = '["T","reflect",0,"success",1,["m"]]' ]; then ok
+  else ng "usage_record: JSON 出力から記録を作る ($ur)"; fi
+  ur=$(usage_record T sanitize 142 '')
+  if [ "$(jq -c '[.kind,.rc,.parse]' <<<"$ur")" = '["sanitize",142,"no-json"]' ]; then ok
+  else ng "usage_record: 空の出力は no-json として記録する ($ur)"; fi
+  ur=$(usage_record T regenerate 1 'Error: x')
+  if [ "$(jq -r '.parse' <<<"$ur")" = no-json ]; then ok
+  else ng "usage_record: JSON でない出力は no-json として記録する ($ur)"; fi
+
+  # --- claude_failure_cause ---
+  if [ "$(claude_failure_cause 142 300)" = "時間切れ (300 秒)" ]; then ok
+  else ng "claude_failure_cause: 142 は時間切れ"; fi
+  if [ "$(claude_failure_cause 1 300)" = "exit=1" ]; then ok
+  else ng "claude_failure_cause: それ以外は終了コード"; fi
+
   # --- parse_sanitize_marker ---
   if [ "$(printf 'REFLECT-SANITIZE: pass\n' | parse_sanitize_marker)" = "pass" ]; then
     ok
@@ -2149,25 +2236,23 @@ else
     # グローバル設定の additionalDirectories (~/.claude) で読める
     # why perl alarm: macOS に timeout(1) がない。ハングすると lock を握ったまま
     # 翌晩以降も塞ぐので上限必須 (SIGALRM で claude ごと落とす)
-    out=$(cd "$REFLECT_CWD" && REFLECT_HEADLESS=1 \
-      perl -e 'alarm shift @ARGV; exec @ARGV' "$TIMEOUT_SEC" \
-      "$CLAUDE_BIN" -p "/reflect --auto $path$since_arg" \
-      --permission-mode dontAsk --model "$MODEL" </dev/null 2>>"$LOG")
+    out=$(run_claude reflect "$TIMEOUT_SEC" "/reflect --auto $path$since_arg")
     rc=$?
 
     if [ $rc -ne 0 ]; then
+      cause=$(claude_failure_cause "$rc" "$TIMEOUT_SEC")
       echo "$sid" >>"$ATTEMPTS"
       if [ "$(attempts_of "$sid")" -ge "$MAX_ATTEMPTS" ]; then
-        log "$sid: claude 失敗 (exit=$rc) が $MAX_ATTEMPTS 回目。hold へ"
+        log "$sid: claude 失敗 (${cause}) が $MAX_ATTEMPTS 回目。hold へ"
         printf '%s\n' "$out" >"$HOLD/$sid-error.txt"
         # why ブレース必須: 直後が全角文字だと bash が変数名境界を誤認識する
         # watermark は前回値のまま (抽出に成功していない範囲を「処理済み」に
         # すると、以後の --since-line がその範囲のシグナルを恒久に落とすため。
         # 次に transcript が伸びたラウンドで失敗範囲ごと再挑戦される)
-        inbox_append "$(date '+%Y-%m-%d') $sid" <<<"処理失敗 x${MAX_ATTEMPTS}。hold/$sid-error.txt を確認"
+        inbox_append "$(date '+%Y-%m-%d') $sid" <<<"処理失敗 x${MAX_ATTEMPTS} (最後は ${cause})。hold/$sid-error.txt を確認"
         mark_done "$sid" "${recorded:-0}"
       else
-        log "$sid: claude 失敗 (exit=$rc)。queue へ戻して次回リトライ"
+        log "$sid: claude 失敗 (${cause})。queue へ戻して次回リトライ"
         printf '%s\n' "$entry" >>"$QUEUE"
       fi
       continue

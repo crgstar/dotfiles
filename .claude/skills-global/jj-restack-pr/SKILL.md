@@ -313,6 +313,7 @@ X は**直近の祖先**を指す。系列の一番古いもの (雛形そのも
 annotate スキル (mirugit) が使える環境なら、`[=X]` / `[~X]` を付けた change のファイルごとに、X の中の雛形のファイルを
 mirugit の比較 (Compare) の左に出す相手として足す (`*N` の内部の同形は足さない)。`compare-hint.ts add --json` でまとめて足し、
 場所は annotate スキルの「比べる相手の候補」、入力の形は `--help` に従う。
+同形なのがファイルの一部 (既存のファイルに足した行など) だけなら、Phase 5 のコピペ関係で突き合わせた行の組を `ranges` に入れる。
 `--commit` / `--partner` には、説明をすべて書き終えてから `jj log -r <change> --no-graph -T commit_id` で取った hash を渡す
 (mirugit が change-id を記録して、その後の書き換えを追う)。
 

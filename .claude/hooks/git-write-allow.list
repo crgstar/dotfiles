@@ -11,6 +11,7 @@ github.com/crgstar/dotfiles                       add commit push
 github.com/crgstar/mirugit                        add commit push
 github.com/crgstar/mirudoc                        add commit push
 github.com/crgstar/claude-plugins-private         add commit push
+github.com/crgstar/dotdeck                        add commit push
 
 # 個人の公開リポ: push は世界への公開になるので確認に回す
 github.com/crgstar/auq-web                        add commit

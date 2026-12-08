@@ -305,35 +305,39 @@ cmux は Claude の起動時に `--settings` で PermissionRequest hook `cmux ho
 PermissionRequest 側の `if: Bash(gh api *)` の登録は残している。静的 ask が無くなったので通常は発火しないが、
 base は routine も読むので、routine で確認が出る場面ではそちらが答える。
 
-### git の add / commit / push は許可の一覧で判定する (PreToolUse)
+### git の push は許可の一覧で判定し、add / commit はどのリポでも通す (PreToolUse)
 
-自分のリポへの `git add` / `git commit` / `git push` は確認なしで通し、それ以外は確認に回す。リポごとに
-分けたいので静的ルールでは書けず (静的 ask は PreToolUse の allow より強く、PermissionRequest の allow は
-上記のとおり cmux の中でダイアログに負ける)、gh api と同じく静的 ask を外して `segment-allow.sh` の
+`git add` / `git commit` はどのリポでも、`git push` は自分のリポへのものだけ確認なしで通し、それ以外は確認に回す。
+push をリポごとに分けたいので静的ルールでは書けず (静的 ask は PreToolUse の allow より強く、PermissionRequest の
+allow は上記のとおり cmux の中でダイアログに負ける)、gh api と同じく静的 ask を外して `segment-allow.sh` の
 PreToolUse で判定する。外した静的 ask は `settings.local/common.json` の `Bash(git push *)` と
 `settings.local/work.json` の `Bash(git add *)` / `Bash(git commit *)`。強制 push の静的 deny
 (`Bash(git push --force *)` / `Bash(git push -f *)`) は base に残す。
+add / commit は送り先が無く手元のリポの中で閉じるので、リポを見分けない。ただし下の引数の規則 (hook を飛ばす・
+.gitignore 済みのファイルを加える形)・設定や環境で git の動きを変える形 (`git -c`・前置きの環境変数・前段の
+`export` や変数の代入)・glob は、add / commit でも確認に回す。
 
 **許可の一覧** は `.claude/hooks/git-write-allow.list` (setup.sh が `~/.claude/hooks/` にリンクする)。
 公開リポに名前を出せない非公開リポは、同じ書式で `.claude/hooks/git-write-allow.private.list` に書く
 (gitignore 済み。あるときだけ setup.sh がリンクし、hook は両方を合わせて読む)。
-1 行に「リポの識別子 (host/owner/name)」と「通す操作」を書く。識別子は、その操作の行き先になるリモートの
+1 行に「リポの識別子 (host/owner/name)」と「通す操作 (push)」を書く。識別子は、push の行き先になるリモートの
 push URL から作る (`_gw_identity`。scp 形式・https・ssh:// を同じ識別子に直す)。行き先のリモートは git push と
 同じ順 (`branch.<名前>.pushRemote` → `remote.pushDefault` → `branch.<名前>.remote` → `origin`) で決め、URL は
 `git remote get-url --push --all` で取るので、pushurl と insteadOf / pushInsteadOf を反映した実際の行き先になる。
-add / commit も同じリモートでリポを見分ける。リポの場所は `-C <絶対パス>` があればそれ、無ければ hook 入力の
-`cwd`。リポを見分けるのは設定を読むコマンドだけで、index には触れない (core.fsmonitor は起動しない)。
-worktree はリモートの設定を本体と共有するので、worktree の中でも本体と同じ判定になる。
+リポの場所は `-C <絶対パス>` があればそれ、無ければ hook 入力の `cwd`。リポを見分けるのは設定を読むコマンドだけで、
+index には触れない (core.fsmonitor は起動しない)。worktree はリモートの設定を本体と共有するので、worktree の中でも
+本体と同じ判定になる。
 
 allow を返す条件 (`is_allowed_git_write`。満たさなければ確認):
 
-- セグメントが `git [-C <絶対パス>] <add|commit|push> ...` の形 (`_gw_parse`)。`git -c ... push`・
-  `GIT_DIR=x git push`・`command git push`・`-C` の相対パス / `~` は通さない
-- それより前のセグメントに、行き先を変えうるものが無い (`GW_ENV_CHANGED`)。`cd`・`export`・変数の代入と、
-  読み取り (status / log / diff / show など) と add / commit / push 以外の git コマンド。**`cd` も
-  `git branch` も静的 allow にあり**、hook が調べられるのは実行前の cwd と設定なので、これが無いと
-  `cd /別のリポ && git push` や `git branch -u x/main && git push` が、調べた行き先 (許可済み) と
-  違う所へ通る
+- セグメントが `git [-C <パス>] <add|commit|push> ...` の形 (`_gw_parse`)。`git -c ... push`・
+  `GIT_DIR=x git push`・`command git push` は通さない。push は `-C` の相対パス / `~` も通さない
+- それより前のセグメントに、環境を変えうるもの (`export`・変数の代入・`source`・`eval` など。`GW_VARS_CHANGED`) が無い。
+  git は環境変数で設定を差し込める (`GIT_CONFIG_PARAMETERS` で `core.fsmonitor` 等) ので add / commit も見る
+- push はさらに、それより前のセグメントに行き先を変えうるもの (`cd` と、読み取り (status / log / diff / show など)
+  と add / commit / push 以外の git コマンド。`GW_ENV_CHANGED`) が無い。**`cd` も `git branch` も静的 allow にあり**、
+  hook が調べられるのは実行前の cwd と設定なので、これが無いと `cd /別のリポ && git push` や
+  `git branch -u x/main && git push` が、調べた行き先 (許可済み) と違う所へ通る
 - 操作ごとの引数の規則 (`_gw_args_ok`):
   - add / push は受理するフラグを列挙し、知らないフラグは確認に回す。git は一意に決まる省略形を受け付ける
     (`--forc` が `--force` になる) ので、危険なフラグを列挙して落とす方式は漏れる。add は `-f` / `--force`
@@ -374,7 +378,7 @@ allow を返す条件 (`is_allowed_git_write`。満たさなければ確認):
   行き先の URL だけでは送る中身がどのリポのものかを確かめられず、会社のリポの中で `git push <一覧のリポの URL> HEAD`
   とすると、会社のコミットが一覧のリポへ確認なしで送られる。登録済みのリモートに限れば行き先はそのリポの設定に従う
   (会社のリポにユーザ自身が個人のリポを登録してあれば、そこへの push は通る)
-- 行き先の push URL がすべて、一覧でその操作を許されたリポのもの
+- push は、行き先の push URL がすべて一覧で push を許されたリポのもの
 
 それ以外で **git の add / commit / push が語として現れたら ask** (`_GIT_WRITE_MENTION_RE`)。gh api と同じく
 `_normalize_for_mention` を通して見るので、`git -C <パス> push`・`bash -c 'git push'`・`jj git push`・
@@ -412,11 +416,17 @@ remote も同じ範囲に絞った (静的 allow の写しである safe-prefix 
 (`git push origin HEAD` としか出ない) ので、登録が書き換わった後の push は人も見抜けなかった。以前の確認が
 実際に防げていたのは URL がコマンドに見える形で、それは上の「登録済みのリモート名」の条件で確認に回る。
 
-- **コミットメッセージをヒアドキュメント (`-m "$(cat <<'EOF' ...)"`) で渡す形は通らない。** ダブルクォート内の
-  `$(` は `has_unsafe_metachar` が unsafe にする (ヒアドキュメントを読み分ける方式は上記の gh api の節のとおり
-  2 度失敗している)。2026-11 に mirugit の直近 30 日のコミット 61 件を数えると、`$(` を使う形が 36 件、
-  複数行の `-m '...'` が 8 件、1 行の `-m` が 12 件、`-F <ファイル>` が 5 件だった。一覧に載せたリポでも、
-  `$(` の形は確認になる
+- **コミットメッセージをヒアドキュメント・コマンド置換 (`-m "$(cat <<'EOF' ...)"`・`-F - <<'EOF'`・バッククォート) で
+  渡す形は、同じコマンドの 1 回目だけ deny で差し戻す** (`_gw_commit_subst_redirectable`。2 回目は ask)。
+  ダブルクォート内の `$(` と `<<` は `has_unsafe_metachar` が unsafe にするので確認なしでは通らず、読み分ける方式は
+  上記の gh api の節のとおり 2 度失敗している。差し戻しの案内は「Write ツールでファイルに書いて `git commit -F <ファイル>`、
+  または複数行の `-m '...'`」で、案内した形 (前に `cd` や `git add` が付いた形を含む) が通ることは self-test で固定してある。
+  印は gh api の差し戻しと同じ `ghp_redirect_claim` を使う。置換より前の引数が通らない commit (`--no-verify`・`-n`) と、
+  `git [-C <パス>] commit` の形でないもの (`git -c ... commit` など) は、出し直しても確認が残るので差し戻さず ask。
+  同じ理由で、差し戻すのは最初に落ちたセグメント (`EVAL_FAIL_SEG`) がその commit のときだけ。前のセグメントが別の理由
+  (`git add -f`・許可の無いコマンド等) で落ちていれば ask にする。
+  2026-11 に mirugit の直近 30 日のコミット 61 件を数えると、`$(` を使う形が 36 件、複数行の `-m '...'` が 8 件、
+  1 行の `-m` が 12 件、`-F <ファイル>` が 5 件だった
 - **静的 ask の歯止めは無い。** hook が異常終了すると判定が無かったことになり、auto mode では分類器に回る
   (gh api と同じ受け入れ)。とくに **bash 3.2 は `"$t。"` のように変数の直後に全角文字を置くと、全角文字の
   バイトまで変数名に読んで unbound variable で落ちる** (`set -u`)。理由文で変数の後に日本語を続けるときは
@@ -425,8 +435,6 @@ remote も同じ範囲に絞った (静的 allow の写しである safe-prefix 
   そのため 3.2 の確認は self-test ではなく、1 件ずつ別のプロセスで hook を呼んで bash 5 と比べる。1 回の呼び出しで
   1 コマンドを判定する実際の使い方では、bash 5 と同じ判定になることを、mirugit の直近 30 日のうち判定が pass 以外に
   なるもの全部と、レビューで挙がった形で確かめた
-- **home でも、一覧に無いリポの add / commit は確認になる。** hook の登録が `common.json` にあるため。
-  以前の home は add / commit に静的 ask が無かった
 - 限界: git の alias (`git p` を push にしたもの)・`make` や `npm run` の中で走る push・スクリプトファイルの中の
   push は拾えない (静的 ask も同じく拾えなかった)。`jj git push` は一覧に載ったリポでも常に確認になる
 - 限界: hook から見えない登録の書き換えは止められず、その後の push は通る。Edit / Write ツールでの `.git/config`・
@@ -457,7 +465,7 @@ remote も同じ範囲に絞った (静的 allow の写しである safe-prefix 
 - 新たに `gh api ... | <cmd> ...` を素通ししたい → `Bash(<cmd> *)` を allow に追加 → `./setup.sh <env>` で prefix 再生成
 - `git -C` で新たなサブコマンドを通したい → `is_safe_git_c` のホワイトリストに追加 (静的 allow ではなく hook 側)
 - `git grep` で新たなフラグを通したい → `is_safe_git_grep` のホワイトリストに追加。値を取るフラグを足すときは arity の解釈が要る点に注意 (現状は値を取らないフラグだけで閉じている)
-- git の add / commit / push を確認なしで通すリポを足す・外す → `.claude/hooks/git-write-allow.list` を書き換える。名前を公開できない非公開リポは `.claude/hooks/git-write-allow.private.list` に書く (リンク済みなら `./setup.sh` は要らない。非公開の一覧を初めて作ったときは要る)。`is_safe_git_c` のサブコマンド集合に add / commit / push を足さないこと (リポを見分けずに通ってしまう)
+- git push を確認なしで通すリポを足す・外す → `.claude/hooks/git-write-allow.list` を書き換える。名前を公開できない非公開リポは `.claude/hooks/git-write-allow.private.list` に書く (リンク済みなら `./setup.sh` は要らない。非公開の一覧を初めて作ったときは要る)。`is_safe_git_c` のサブコマンド集合に add / commit / push を足さないこと (引数の規則 `_gw_args_ok` を飛ばし、push はリポも見分けずに通ってしまう)
 - `is_safe_git_c` のサブコマンド集合に `grep` を足さないこと。あちらは「サブコマンドより後ろのオプションは検査しない」方針なので、足すと `git -C <path> grep -O'任意コマンド'` が素通りする
 - hook ロジック側の self-test: `bash .claude/hooks/segment-allow.sh --self-test`。gh api の書き込みの判定を変えたら `bash .claude/hooks/gh-write-policy.sh --self-test` も回す
 - 派生規則側の self-test: `./setup.sh --self-test` (設定は書き換えない)。hook 側の self-test は SAFE_PREFIXES を自前で手書きしており実際の派生結果を見ないので、この 2 本は別物として両方回す。片方だけだと「hook だけが静的 allow より狭い」状態が緑で通る
@@ -712,15 +720,17 @@ git の `--output`・gh api の書き込み等) を探さないと見つから�
   git の書き込みの語も同じく消してから、大小文字を問わずに見る。glob で書いた `g?t push` とサブコマンドの位置の
   glob `git p?sh` も書き込みとして扱う)。
   cwd は呼び出しをまたいで持ち越されないことがある (作業ディレクトリの外への `cd` は次の呼び出しに残らない)。
-  `cd /別のリポ` と `git add .` を分けると git add が元の cwd のリポで走り、そこが許可の一覧にあれば確認なしで通る。
+  `cd /別のリポ` と `git add .` を分けると、git add が元の cwd のリポで確認なしで走る (add / commit はどのリポでも通る)。
   cd + 相対パスのスキル実行も、`cd` と分けると相対パスの解決先が hook と実行時でずれる形に戻る
-- **git の add / commit / push を含むコマンドは、すべて許可の一覧に載ったリポへの操作のときだけ差し戻す**
+- **git の add / commit / push を含むコマンドは、分けた後にどれも確認なしで通りうるときだけ差し戻す**
   (`segment-allow.sh` の `_split_git_writes_permitted` が確かめて、`split_gate_wants_split` の第 2 引数に 1 を渡す)。
-  分けた add・commit・push は 1 つずつ判定し直されるので、一覧に載ったリポなら確認なしで通るが、載っていないリポでは
-  1 回だった確認が最大 3 回に増えるだけになる。行き先を変えうる前段 (変数の代入・export・git checkout 等。分けると
-  持ち越されないものがある) があるとき、どのリポへの操作か読めないとき、引数が確認なしで通らない形 (push の強制・
-  一覧外のリモートへの push 等。push は位置引数の行き先で判定する) のとき、コマンドが `PRETOOL_MAX_CHARS` を超える
-  とき (区切りの解析が 1 文字ずつで遅いため) も差し戻さない。一覧を知らない
+  分けた add・commit・push は 1 つずつ判定し直されるので、add / commit と一覧に載ったリポへの push なら確認なしで通るが、
+  載っていないリポへの push を含むと、1 回だった確認が増えるだけになる。環境を変えうる前段 (変数の代入・export 等。
+  分けると持ち越されない) があるとき、引数が確認なしで通らない形 (add -f・commit --no-verify・push の強制・一覧外の
+  リモートへの push 等。push は位置引数の行き先で判定する) のとき、git の書き込みのセグメントにクォート外の展開・リダイレクト・
+  glob・空の引数があるとき (`is_safe_segment` と同じ条件。分けても確認が残る)、サブコマンドの位置に glob があるとき、push の前で
+  行き先を変えうる操作 (git checkout 等) をしているか push がどのリポへの操作か読めないとき、コマンドが
+  `PRETOOL_MAX_CHARS` を超えるとき (区切りの解析が 1 文字ずつで遅いため) も差し戻さない。一覧を知らない
   `escalate-unsafe-bash.sh` は 1 を渡さないので、git の書き込みが語として現れるコマンドを差し戻さない
   (`has_dangerous_shape` の `DANGER_NO_SPLIT` もこれを止めるが、そちらはその判定が最初に当たったときしか立たず、
   `segment-allow.sh` は見ないので、両 hook が通る `split_gate_wants_split` で止める)

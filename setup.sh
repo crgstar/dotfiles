@@ -807,7 +807,7 @@ target_hooks() {
             "$HOME/.claude/hooks/gh-write-policy.sh"
   link_file "$DOTFILES_DIR/.claude/hooks/segment-allow.sh" \
             "$HOME/.claude/hooks/segment-allow.sh"
-  # segment-allow.sh が読む、確認なしで通す git の add / commit / push の許可の一覧
+  # segment-allow.sh が読む、確認なしで通す git push の許可の一覧
   link_file "$DOTFILES_DIR/.claude/hooks/git-write-allow.list" \
             "$HOME/.claude/hooks/git-write-allow.list"
   # 公開リポに名前を出せない非公開リポの許可の一覧。gitignore 済みで、無い環境もある

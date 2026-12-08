@@ -1,20 +1,17 @@
-# segment-allow.sh が確認なしで通す git の add / commit / push の許可の一覧。
-# 1 行に「リポの識別子」と「通す操作 (add / commit / push)」を空白区切りで書く。
-# 識別子は、その操作の行き先になるリモートの push URL を host/owner/name に直したもの
+# segment-allow.sh が確認なしで通す git push の許可の一覧。git add / commit はどのリポでも通すので載せない。
+# 1 行に「リポの識別子」と「通す操作 (push)」を空白区切りで書く。
+# 識別子は、push の行き先になるリモートの push URL を host/owner/name に直したもの
 # (git@github.com:owner/name.git も https://github.com/owner/name も github.com/owner/name。大文字小文字は区別しない)。
-# 載っていないリポ・操作は確認ダイアログに回る。強制 push・削除・hook を飛ばす形は、ここに載っていても確認に回る。
-# 仕組みは .claude/rules/hook-permission.md の「git の add / commit / push は許可の一覧で判定する」。
+# 載っていないリポは確認ダイアログに回る。強制 push・削除・行き先の変更は、ここに載っていても確認に回る。
+# 仕組みは .claude/rules/hook-permission.md の「git の push は許可の一覧で判定し、add / commit はどのリポでも通す」。
 # 公開リポに名前を出せない非公開リポは、同じ書式で git-write-allow.private.list (gitignore 済み) に書く。
 
-# 個人の非公開リポと dotfiles: すべて通す
-github.com/crgstar/dotfiles                       add commit push
-github.com/crgstar/mirugit                        add commit push
-github.com/crgstar/mirudoc                        add commit push
-github.com/crgstar/claude-plugins-private         add commit push
-github.com/crgstar/dotdeck                        add commit push
+# 個人の非公開リポと dotfiles
+github.com/crgstar/dotfiles                       push
+github.com/crgstar/mirugit                        push
+github.com/crgstar/mirudoc                        push
+github.com/crgstar/claude-plugins-private         push
+github.com/crgstar/dotdeck                        push
 
-# 個人の公開リポ: push は世界への公開になるので確認に回す
-github.com/crgstar/auq-web                        add commit
-github.com/crgstar/claude-plugins                 add commit
-github.com/crgstar/claude-spinner-verbs-japanese  add commit
-github.com/crgstar/repohue                        add commit
+# 個人の公開リポ (auq-web・claude-plugins・claude-spinner-verbs-japanese・repohue) は載せない。
+# push は世界への公開になるので確認に回す

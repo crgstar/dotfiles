@@ -172,13 +172,20 @@ permission ルールでこの経路は閉じられない (`core.fsmonitor` だ�
   トークン方式でも同じ)。短縮形 (`git grep -O`) は対象外 — `git grep` は `is_safe_git_grep` の
   ホワイトリストが担う。列挙方式なので、ここに無い書き込み・実行オプションは通る
 
-### Claude が起動する git の `core.fsmonitor` を env で切る
+### Claude が起動する git の `core.fsmonitor` と、bare リポの暗黙の使用を env で切る
 
 `core.fsmonitor` は `status` / `diff` / `fetch` / `ls-files` が index を更新するときに、
 リポジトリの `.git/config` に書かれたコマンドを起動する。`settings.json` の `env` で
 `GIT_CONFIG_COUNT=1` / `GIT_CONFIG_KEY_0=core.fsmonitor` / `GIT_CONFIG_VALUE_0=false` を渡すと、
 コマンドライン相当の設定としてリポジトリ設定より優先され、仕込まれた fsmonitor は起動しない
 (git 2.52 で実測)。ユーザがターミナルで打つ git には影響しない。
+
+同じ env の 2 番目で `safe.bareRepository=explicit` を渡し、`--git-dir` / `GIT_DIR` で明示しない bare リポを
+git に使わせない。clone したリポの中に bare リポの形のディレクトリ (自前の `hooks/` と `core.worktree` 付き) を
+仕込まれると、`git -C <そこ> commit` で仕込まれた pre-commit が走る。add / commit はどのリポでも確認なしで
+通すので、hook では止まらない (git 2.56 で、無いと走り、あると `cannot use bare repository` で止まると実測)。
+jj (通常・colocate・workspace) の push / fetch、手元の bare リモートへの git push / fetch / clone、
+git worktree、Nix の flake と fetchGit はこの設定のままで通る (同じく実測)。
 
 - `base` (`.claude/settings.json`) に置く。クラウド routine も同じ保護を受けてよいため
 - `diff.external` は同じ方法で無効化できない。`GIT_CONFIG_VALUE=` (空) にすると、diff.external が

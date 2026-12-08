@@ -14,7 +14,7 @@ description: >
 3. **ドラフトを見せて確認を取る**: 下書きと推敲は `~/.claude/skills/shared/draft-review.md` に従い、推敲の基準に「本文の分量」の節を渡す。PRコメントは他人に見える公開行為なので、ユーザーの了承が出るまで公開しない。ドラフトが溜まったまま提示を先延ばしにしない。
 4. **`unslop` が当たっていることを確かめる**: 太字の飾り・矢印での代用・中身のない述部が残ると、直してほしいことが埋もれる。
 5. **重要度タグ**: このスキル経由で投稿するコメントには必ず `[must]`/`[should]`/`[may]` を付ける(対象PRにその慣習が無くても付ける)。どのタグが適切か迷う場合はユーザーに確認する。
-6. **署名**: 特に指示が無ければ `🤖 Generated with [Claude Code](https://claude.com/claude-code)` を付ける(`create-pr` と同じ慣習)。
+6. **署名**: 末尾に空行 + `🤖 Generated with [Claude Code](https://claude.com/claude-code)` を付ける(`create-pr` と同じ慣習)。
 7. **置き換えを頼む指摘は suggestion にする**: 下記同名の節に従う。
 8. **投稿方式は PENDING が既定**: ユーザーが即時公開を明示していない限り、下記「PENDING(下書き)で投稿(既定)」の手順を使う。投稿前に対象PRで自分(gh認証ユーザー)のPENDINGレビューが既に開いていないか確認しておくと、後段の分岐がスムーズ。
 
@@ -84,12 +84,11 @@ description: >
 
 **なぜ既定がPENDINGか**: 一度 `pulls/.../comments`(通常投稿)で即時公開すると、後から「PENDINGにして」と言われた場合に「PENDINGへ同内容を追記→公開済みの元コメントを削除」という往復が発生する(下記「公開済みをPENDINGに変換」参照)。投稿前にPENDINGを選んでおけばこの手戻りが要らない。
 
+**書き込みの本文と mutation のクエリは Write ツールでファイルに書き、`-F body=@<本文のファイル>` / `-F query=@<クエリのファイル>` で渡す。** ヒアドキュメント・`$(cat ...)`・クォート内の改行では渡さない。書き込みの `gh api` は区切り (`&&` `;` `|`・改行) を含まない単独のコマンドにする。
+
 **まだ PENDING レビューが無い場合**は `event` を省略して作る(`event` を渡すと即座に公開されてしまう):
 ```bash
-gh api repos/{owner}/{repo}/pulls/{number}/reviews \
-  -f commit_id="<head SHA>" \
-  -F 'comments[][path]=path/to/file.go' -F 'comments[][line]=123' \
-  -F 'comments[][side]=RIGHT' -F 'comments[][body]=...'
+gh api repos/{owner}/{repo}/pulls/{number}/reviews -f commit_id=<head SHA> -F 'comments[][path]=path/to/file.go' -F 'comments[][line]=123' -F 'comments[][side]=RIGHT' -F 'comments[][body]=@<本文のファイル>'
 ```
 
 **既に PENDING レビューがある場合**、それに追記するには GraphQL の `addPullRequestReviewThread` を使う(`line`/`side` を直接指定できる。似た名前の `addPullRequestReviewComment` は旧い diff `position` 指定が必要で使いにくいので避ける)。
@@ -101,29 +100,30 @@ gh api repos/{owner}/{repo}/pulls/{number}/reviews \
      reviews(first: 20) { nodes { id databaseId state author { login } } }
    } } }'
    ```
-2. 見つけた `pullRequestReviewId` へ追記する:
-   ```bash
-   gh api graphql -f query='
+2. 見つけた `pullRequestReviewId` へ追記する。クエリのファイル:
+   ```graphql
    mutation($reviewId: ID!, $body: String!, $path: String!, $line: Int!, $prId: ID!) {
      addPullRequestReviewThread(input: {
        pullRequestId: $prId, pullRequestReviewId: $reviewId,
        body: $body, path: $path, line: $line, side: RIGHT
      }) { thread { comments(first: 1) { nodes { databaseId } } } }
-   }' -f prId="<PR node id>" -f reviewId="<review node id>" \
-      -f body="$(cat draft.txt)" -f path="path/to/file.go" -F line=123
+   }
+   ```
+   ```bash
+   gh api graphql -F query=@<クエリのファイル> -f prId=<PR node id> -f reviewId=<review node id> -F body=@<本文のファイル> -f path=path/to/file.go -F line=123
    ```
 
 既存の PENDING レビューには**ユーザー自身が書いたコメントが入っていることがある**。追記前に中身を確認し、Submit するとユーザーの分も同時に公開されることを伝えて公開判断を委ねる。
 
 ## PENDING コメントの書き直し
 
-PENDING のコメントは REST の `pulls/comments/{id}` から見えない(404)。投稿後に文面を直すときは GraphQL の `updatePullRequestReviewComment` を使う。node id は上のレビュー取得クエリに `comments(first: N) { nodes { id path line } }` を足し、path + line で対応付ける。
+PENDING のコメントは REST の `pulls/comments/{id}` から見えない(404)。投稿後に文面を直すときは GraphQL の `updatePullRequestReviewComment` を使う(本文とクエリは上と同じくファイルで渡す)。node id は上のレビュー取得クエリに `comments(first: N) { nodes { id path line } }` を足し、path + line で対応付ける。
 
 書き直しはドラフトのファイルにも新しい版として残す。二重管理になると次の差し替えで GitHub と食い違うため。
 
 ## 即時公開したいとき(ユーザーが明示した場合のみ)
 
-`gh api repos/{owner}/{repo}/pulls/{number}/comments` に `body`/`commit_id`/`path`/`line`/`side` を渡す。1回の呼び出しごとに GitHub が自動でその1件だけを含む単発レビューを作り、即座に `COMMENTED`(公開)状態になる。
+`gh api repos/{owner}/{repo}/pulls/{number}/comments` に `body`/`commit_id`/`path`/`line`/`side` を渡す。1回の呼び出しごとに GitHub が自動でその1件だけを含む単発レビューを作り、即座に `COMMENTED`(公開)状態になる。本文は上と同じくファイルで渡す。
 
 ## リカバリ: 公開済みのコメントを PENDING に変換したい場合
 

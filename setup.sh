@@ -800,6 +800,11 @@ target_skills() {
 target_hooks() {
   link_file "$DOTFILES_DIR/.claude/hooks/lib/bash-safety.sh" \
             "$HOME/.claude/hooks/lib/bash-safety.sh"
+  # GitHub への書き込みの判定。segment-allow.sh / gh-write-policy.sh / pr-comment-signature.sh が読む
+  link_file "$DOTFILES_DIR/.claude/hooks/lib/gh-write-policy.sh" \
+            "$HOME/.claude/hooks/lib/gh-write-policy.sh"
+  link_file "$DOTFILES_DIR/.claude/hooks/gh-write-policy.sh" \
+            "$HOME/.claude/hooks/gh-write-policy.sh"
   link_file "$DOTFILES_DIR/.claude/hooks/segment-allow.sh" \
             "$HOME/.claude/hooks/segment-allow.sh"
   # segment-allow.sh が読む、確認なしで通す git の add / commit / push の許可の一覧

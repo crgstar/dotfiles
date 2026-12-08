@@ -183,6 +183,10 @@
       "Bash(git push -f *)",
       "Bash(git reset --hard *)"
     ],
+    "ask": [
+      "Bash(gh api *--hostname*)",
+      "Bash(gh api *--input*)"
+    ],
     "additionalDirectories": [
       "~/.mirugit",
       "~/.claude",

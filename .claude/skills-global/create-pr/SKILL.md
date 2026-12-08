@@ -125,24 +125,24 @@ drafted title + body を、方針の承認と推敲を済ませたかと併せ�
 
 ## Phase 7: push して PR を作る
 
+本文は Write ツールでファイル (scratchpad 等) に書き、`--body-file <本文のファイル>` で渡す。ヒアドキュメント・`$(cat ...)`・クォート内の改行では渡さない。`gh pr create` / `gh pr edit` は区切り (`&&` `;` `|`・改行) を含まない単独のコマンドにする。
+
 ```bash
 git push -u origin <branch>
-gh pr create --title "<title>" --body "$(cat <<'EOF'
-<body>
-
-🤖 Generated with [Claude Code](https://claude.com/claude-code)
-EOF
-)"
 ```
 
-URL をユーザに返す。
+PR は下書きで作る:
+
+```bash
+gh pr create --draft --title '<title>' --body-file <本文のファイル>
+```
+
+URL をユーザに返す。下書きの公開 (`gh pr ready`) は、ユーザに言われてから行う。
 
 ## 注意事項
 
-- **署名は固定**: 本文末尾に必ず `🤖 Generated with [Claude Code](https://claude.com/claude-code)` を 1 行空けて付ける
+- **署名は固定**: 本文末尾に必ず `🤖 Generated with [Claude Code](https://claude.com/claude-code)` を 1 行空けて付ける。署名より後ろに行を足さない
 - `git add -A` / `git add .` は使わない。変更ファイルを明示指定する
 - `--no-verify` で pre-commit hook をスキップしない
 - 既存 PR の本文を直すときは、GitHub から今の本文を取り直してから書き換える。Web での編集などで、手元の版と食い違っていることがある
 - PR を作った後に変更の中身が変わったら、タイトルも本文と一緒に書き直す
-- 改行を含む body は HEREDOC 経由 (`--body "..."` 直渡しはシェルが壊す)
-- `<<'EOF'` (quoted heredoc) 内ではバックティック・`$` を含め一切エスケープしない（シェル展開が発生しないため）

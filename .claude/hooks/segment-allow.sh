@@ -4,7 +4,8 @@
 # safe-prefix に該当するときだけ allow を返す。1 つでも該当しない
 # セグメントがあれば `{}` を返して静的ルールに委譲する。
 # PreToolUse で呼ばれたときは、allow にならず gh api が語として現れるコマンドに ask を返す
-# (pretool_decision。静的 ask の `Bash(gh api *)` の代わり)。
+# (pretool_decision。静的 ask の `Bash(gh api *)` の代わり)。gh api の書き込みのうち、
+# lib/gh-write-policy.sh が読み分けた形は allow / deny / 差し戻し (1 回目だけ deny) にする。
 #
 # Why segments instead of prefix-only:
 #   現行フックは「コマンド先頭が gh api か」しか見ていないため、
@@ -44,6 +45,8 @@ SAFE_PREFIX_FILE="${SAFE_PREFIX_FILE:-$HOME/.claude/hooks/segment-allow.prefixes
 # has_dangerous_shape / tokenize_quoted / DOTFILES_SKILLS_DIR は
 # escalate-unsafe-bash.sh と共有 (lib/ も ~/.claude/hooks/lib/ にリンクされる前提。setup.sh)。
 source "$(dirname "${BASH_SOURCE[0]}")/lib/bash-safety.sh"
+# gh api の書き込みの判定 (署名・下書きのレビュー・人に関係する書き込み)。gh-write-policy.sh と共有
+source "$(dirname "${BASH_SOURCE[0]}")/lib/gh-write-policy.sh"
 
 # 安全プレフィクスを配列に読み込む。コメント行 (# で始まる) と空行は無視。
 load_safe_prefixes() {
@@ -1572,7 +1575,9 @@ _seg_mentions_git_write() {
 # なった (コードレビューで実測)。読み違えても ask 側に倒れるよう、語として現れたら確認に回す。
 # git の add / commit / push も同じ扱い: 静的 ask を外した代わりに、許可の一覧に載ったリポへの
 # 決まった形だけ allow、それ以外で語として現れたら ask (`git -C <パス> push` も `jj git push` も)。
-# 1 行目が判定、allow / ask のときは 2 行目以降が理由文。
+# gh api の書き込みは lib/gh-write-policy.sh で分ける。署名付きのコメント・下書きのレビュー等の決まった形は
+# allow、署名なしは deny、本文を hook が読めない形は redirect (main が 1 回目だけ deny で差し戻す)。
+# 1 行目が判定 (allow / ask / deny / redirect / pass)、pass 以外は 2 行目以降が理由文。
 pretool_decision() {
   local cmd="$1" norm too_long=0 gw=0
   norm="$(_normalize_for_mention "$cmd")"
@@ -1596,6 +1601,23 @@ pretool_decision() {
     return
   fi
   if [[ "$norm" =~ $_GH_API_MENTION_RE ]]; then
+    # 書き込みは lib/gh-write-policy.sh で分ける (署名付きのコメント・下書きのレビュー等は allow、
+    # 署名なしは deny、本文を読めない形は redirect)。対象外 (none) と長すぎる形は従来どおり ask
+    if [ "$too_long" = 0 ]; then
+      ghp_api_decide "$cmd" "$GW_CWD"
+      case "$GHP_DECISION" in
+        allow|deny|redirect)
+          echo "$GHP_DECISION"
+          printf '%s' "$GHP_REASON"
+          return
+          ;;
+        ask)
+          echo ask
+          _ask_reason "$cmd" 0 "$GHP_REASON"
+          return
+          ;;
+      esac
+    fi
     echo ask
     _ask_reason "$cmd" "$too_long"
     return
@@ -1652,9 +1674,12 @@ _gh_api_mention_lines() {
 # why 理由を分ける: 確認ダイアログでユーザが「何を、なぜ確認させられているのか」を判断できるように
 # する。書き込みなら承認、読み取りなのに落ちたなら hook の判定漏れとして直す、の分かれ目になる。
 _ask_reason() {
-  local cmd="$1" too_long="$2" lines
+  local cmd="$1" too_long="$2" policy="${3:-}" lines
   printf '%s\n' 'gh api の書き込み、または読み取りに限ると判定できない gh api の呼び出しです'
-  if [ "$too_long" = 1 ]; then
+  if [ -n "$policy" ]; then
+    # lib/gh-write-policy.sh が書き込みとして読めたうえで確認にした理由
+    printf '理由: %s\n' "$policy"
+  elif [ "$too_long" = 1 ]; then
     printf '理由: コマンドが %d 字あり、判定する長さの上限 (%d 字) を超えたため、読み取りかどうかを判定していません\n' \
       "${#cmd}" "$PRETOOL_MAX_CHARS"
   elif [ -z "$EVAL_FAIL_SEG" ]; then
@@ -1738,6 +1763,17 @@ main() {
     res="$(pretool_decision "$cmd")"
     case "${res%%$'\n'*}" in
       allow) emit_pretool allow "${res#*$'\n'}" ;;
+      deny) emit_pretool deny "${res#*$'\n'}" ;;
+      redirect)
+        # 本文を hook が読めない gh api の書き込み。同じコマンドの 1 回目だけ deny で差し戻し、
+        # ファイルで渡す形に出し直させる (lib/gh-write-policy.sh)。2 回目は split gate を通さずに ask
+        # (split gate でもう一度差し戻すと、同じコマンドを 2 度止めることになる)
+        if ghp_redirect_claim "$sid" "$cmd"; then
+          emit_pretool deny "${res#*$'\n'}"
+        else
+          emit_pretool ask "${res#*$'\n'} (同じコマンドの 2 回目なので、差し戻さずに確認に回しました)"
+        fi
+        ;;
       ask)
         # 長い複合コマンドは、同じコマンドの 1 回目だけ ask の代わりに deny で差し戻し、
         # 確認が要る部分を短い単独の呼び出しに分けさせる (lib/bash-safety.sh の split_gate_*)
@@ -2259,9 +2295,25 @@ GET'"
   assert_pretool 'Accept ヘッダ (--header=)' allow "gh api repos/foo/bar/readme --header='accept: application/vnd.github.raw'"
   assert_pretool 'git -C 読み取り' allow 'git -C /repo log --oneline -5'
   assert_pretool 'git grep' allow 'git grep -n foo'
-  # gh api が現れて allow でないものは、形を問わず ask
+  # gh api が現れて allow でないものは、lib/gh-write-policy.sh が書き込みとして分けたもの以外は ask
   assert_pretool 'DELETE' ask 'gh api -X DELETE repos/foo/bar/git/refs/heads/x'
-  assert_pretool 'POST (パラメータ付き)' ask 'gh api repos/foo/bar/issues -f title=x'
+  assert_pretool 'POST (決めていない書き込み)' ask 'gh api repos/foo/bar/labels -f name=x'
+  # 書き込みの分け方 (詳細は gh-write-policy.sh の self-test)。案内した出し直し方がここで止まらないことも見る
+  local ghp_tmp
+  ghp_tmp="$(mktemp -d "${TMPDIR:-/tmp}/segment-ghp-XXXXXX")"
+  printf 'ok\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n' > "$ghp_tmp/signed.md"
+  printf 'ok\n' > "$ghp_tmp/unsigned.md"
+  printf '%s\n' 'mutation($b: String!) { addComment(input: {subjectId: "I_1", body: $b}) { clientMutationId } }' > "$ghp_tmp/q.graphql"
+  GW_CWD="$ghp_tmp"
+  assert_pretool 'issue の作成に本文なし (署名なし)' deny 'gh api repos/foo/bar/issues -f title=x'
+  assert_pretool 'コメント (-F body=@ 署名あり)' allow 'gh api repos/o/r/issues/1/comments -F body=@signed.md'
+  assert_pretool 'コメント (-F body=@ 署名なし)' deny 'gh api repos/o/r/issues/1/comments -F body=@unsigned.md'
+  assert_pretool 'コメント (-F query=@ と本文の変数)' allow 'gh api graphql -F query=@q.graphql -F b=@signed.md'
+  assert_pretool 'コメント (区切りの後ろ)' redirect 'cd /tmp && gh api repos/o/r/issues/1/comments -F body=@signed.md'
+  assert_pretool 'event 付きのレビュー' ask 'gh api repos/o/r/pulls/1/reviews -F body=@signed.md -f event=COMMENT'
+  assert_reason 'event 付きのレビュー' 'gh api repos/o/r/pulls/1/reviews -F body=@signed.md -f event=COMMENT' '作ると同時に公開' '  gh api repos/o/r/pulls/1/reviews'
+  GW_CWD=''
+  rm -rf "$ghp_tmp"
   assert_pretool 'graphql mutation' ask "gh api graphql -f query='mutation { x }'"
   assert_pretool 'mutation をクォート分割' ask "gh api graphql -f query='mutatio'n{x}"
   assert_pretool 'mutation を \\ で分割' ask 'gh api graphql -f query=mutatio\n{x}'
@@ -2328,10 +2380,10 @@ GET'"
   assert_reason 'DELETE' 'gh api -X DELETE repos/a/b' 'メソッドが GET 以外 (DELETE)' '  gh api -X DELETE repos/a/b'
   assert_reason '--method=PATCH' 'gh api --method=PATCH repos/a/b' 'メソッドが GET 以外 (PATCH)'
   assert_reason 'GET の後に DELETE' 'gh api -X GET -X DELETE repos/a/b' '(DELETE)'
-  assert_reason 'POST (パラメータ付き)' 'gh api repos/a/b/issues -f title=x' 'POST になる'
+  assert_reason 'POST (パラメータ付き)' 'gh api user/repos -f name=x' 'POST になる'
   assert_reason '@file' 'gh api -X GET repos/a/b -F q=@/tmp/x' 'q=@/tmp/x'
   assert_reason 'mutation' "gh api graphql -f query='mutation { x }'" 'mutation'
-  assert_reason 'graphql -X' "gh api graphql -X POST -f query='{ a }'" '-X / --method'
+  assert_reason 'graphql -X' "gh api graphql -X GET -f query='{ a }'" '-X / --method'
   assert_reason 'URL エンドポイント' 'gh api https://example.com/x' 'GitHub 以外のホスト'
   assert_reason '--input' 'gh api repos/a/b --input body.json' '--input'
   assert_reason '--hostname' 'gh api --hostname h.example repos/a/b' '--hostname'
@@ -2427,6 +2479,11 @@ GET'"
   sg_reason="$(sg_main "$sg_cmd" s3 permissionDecisionReason)"
   assert_sg '差し戻しの理由に出し直し方と確認の理由' \
     "$([[ "$sg_reason" == *'出し直し方'* && "$sg_reason" == *'(DELETE)'* && "$sg_reason" == *'(2 行目)'* ]] && echo ok)" ok
+  # 本文を hook が読めない gh api の書き込み (lib/gh-write-policy.sh の redirect) も、同じコマンドの 1 回目だけ deny。
+  # 2 回目は split gate でもう一度差し戻さず ask にする
+  sg_cmd=$'echo start\ngh api repos/o/r/issues/1/comments -f body="$(cat x.md)"\necho done'
+  assert_sg '本文を読めない書き込みの 1 回目は deny' "$(sg_main "$sg_cmd" s4)" deny
+  assert_sg '本文を読めない書き込みの 2 回目は ask' "$(sg_main "$sg_cmd" s4)" ask
   rm -rf "$sg_tmp"
 
   # ---- git の書き込み (許可の一覧) ----

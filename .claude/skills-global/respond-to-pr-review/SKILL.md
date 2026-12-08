@@ -77,7 +77,7 @@ description: >
 
 見直しはサブエージェントに委譲し、差し替え案を返させる（更新は自分が行う）。書いた側のコンテキストでは、記述と実態のズレが見えない。
 
-1. 対応で加わった変更（振る舞い変更、スコープ拡張、テスト件数増減など）が PR 本文の Summary / Test plan に反映されているか確認し、必要なら `gh pr edit {number} --body-file <file>` で更新する。差し替え後も署名行（`🤖 Generated with` 等）は残す。
+1. 対応で加わった変更（振る舞い変更、スコープ拡張、テスト件数増減など）が PR 本文の Summary / Test plan に反映されているか確認し、必要なら `gh pr edit {number} --body-file <file>` で更新する。差し替え後の本文の末尾には `🤖 Generated with [Claude Code](https://claude.com/claude-code)` の行を置く。
 2. **本文中の検証可能な記述（変更ファイル一覧・行数・件数等）は、触らない箇所も含めて `gh pr view --json files` / `git diff --stat` で実態と突合する**。自分が編集する本文に未検証の記述を残すと、食い違いが自分の主張として通ってしまうため。
 3. **本文が古い実装を説明したまま残っていないか読み直す。** 計測値・テスト結果は対象のコードが変わった時点で取り直し、測ったコミットを併記する。読み手が古さを判定できるため。
 4. 更新後、反映された本文を再取得して確認する。
@@ -103,30 +103,49 @@ description: >
 
 3. **流れに合意済みでも、返信文面は投稿前に見せて合意を得る。** フロー合意は文面合意ではないため。
 
-4. 各コメントに返信する。インラインコメントはスレッド返信、issue コメント・レビュー本文への返信はスレッド返信 API が無いため新規 issue コメントで返す（どの指摘への返信か冒頭で分かるようにする）:
-   ```bash
-   # インラインコメントへの返信
-   gh api repos/{owner}/{repo}/pulls/{number}/comments/{comment_id}/replies \
-     -X POST -f body="<対応内容の簡潔な説明>
-
-   <署名>"
-   # issue コメント・レビュー本文への返信
-   gh api repos/{owner}/{repo}/issues/{number}/comments \
-     -X POST -f body="<対応内容の簡潔な説明>
-
-   <署名>"
-   ```
-   - **インライン返信は、1 件ずつ公開する代わりに下書き（PENDING）レビューに積んで最後にまとめて submit できる。** submit まで何度でも直せるので、文面を何度か直す見込みならこちら。作るのは review API の「`event` を指定しない作成」で、各スレッドへの返信は GraphQL の `addPullRequestReviewThreadReply` にその review の ID を渡す。下書きの表示ではハッシュがリンクにならないが submit 後はリンクになるので、下書きで確かめようとしない。下の確認は数値 ID を取るので、返信を作るときに `databaseId` も取っておく。
+4. 各コメントに返信する。書き込みの本文と mutation のクエリは Write ツールでファイルに書き、`-F body=@<本文のファイル>` / `-F query=@<クエリのファイル>` で渡す。ヒアドキュメント・`$(cat ...)`・クォート内の改行では渡さない。書き込みの `gh api` は区切り (`&&` `;` `|`・改行) を含まない単独のコマンドにする。
+   - インラインコメントへの返信は、下書き（PENDING）レビューに積んでから最後にまとめて公開する:
+     1. 自分の下書きを `review-comment` スキルの「既に PENDING レビューがある場合」の手順 1 で探す。あれば、その node id (`id`) と数値 id (`databaseId`) を使う。ユーザーのコメントが入っていれば、公開すると一緒に出ることを伝えて公開判断を委ねる。無ければ `event` を付けずに作り、node id (`node_id`) と数値 id (`id`) を控える:
+        ```bash
+        gh api repos/{owner}/{repo}/pulls/{number}/reviews -X POST --jq '{node_id, id}'
+        ```
+     2. スレッドの node ID を取る。先頭のコメントの `databaseId` を Phase 1 で取ったコメントの id (`in_reply_to` があればその値) と突き合わせて、返信先のスレッドを決める:
+        ```bash
+        gh api graphql -f query='query{repository(owner:"<owner>",name:"<repo>"){pullRequest(number:<number>){reviewThreads(first:100){nodes{id comments(first:1){nodes{databaseId}}}}}}}'
+        ```
+     3. スレッドごとに返信を積む。返ってきた `databaseId` は手順 5 の確認に使う:
+        ```bash
+        gh api graphql -F query=@<クエリのファイル> -f rid=<レビューの node id> -f tid=<スレッドの node ID> -F body=@<本文のファイル>
+        ```
+        クエリのファイル:
+        ```graphql
+        mutation($rid: ID!, $tid: ID!, $body: String!) {
+          addPullRequestReviewThreadReply(input: {pullRequestReviewId: $rid, pullRequestReviewThreadId: $tid, body: $body}) {
+            comment { databaseId }
+          }
+        }
+        ```
+     4. 全件積んだら公開する:
+        ```bash
+        gh api repos/{owner}/{repo}/pulls/{number}/reviews/<レビューの数値 id>/events -f event=COMMENT
+        ```
+   - issue コメント・レビュー本文への返信は、スレッド返信 API が無いため新規 issue コメントで返す（どの指摘への返信か冒頭で分かるようにする）:
+     ```bash
+     gh api repos/{owner}/{repo}/issues/{number}/comments -F body=@<本文のファイル> --jq .id
+     ```
    - 返信本文は対応内容だけを書く。指摘内容の要約・言い換え・背景の再解説は書かない（レビュアーは自分のコメントを読めるため、復唱に情報量が無い）。
    - AI レビュアー（Copilot 等）への返信はお礼・挨拶は入れず、事実と判断理由のみ書く。人間のレビュアーへの返信には通常の敬語・お礼を入れる。
    - **返信に書く事実は一次情報で確認済みのものだけにする。** 他リポの慣例・前提条件・コードの挙動などを根拠に挙げるときは、断定する前に裏取りする（スコープ外/対応不要と返す場合の根拠も例外ではない）。未確認の推測を断定形で書かない。
    - 対応したコミットハッシュ（短縮形）を含める。**ASCII 境界 (スペース+括弧) で囲む**: `〜しました (daea499)。` の形式にする。日本語句読点 (`。` `、`) と直結する・バッククォートで囲むと GitHub のオートリンクが効かない。
-   - **ハッシュは push 済みでないとリンクにならない。** 返信の公開（下書きなら submit）より先に push し、その後 amend / rebase でハッシュが変わったら本文も貼り直す。
-   - 末尾に空行 + 署名を付ける。
+   - **ハッシュは push 済みでないとリンクにならない。** 返信の公開（インラインへの返信は下書きの公開）より先に push し、その後 amend / rebase でハッシュが変わったら本文も貼り直す。下書きの表示ではリンクにならないので、下書きで確かめようとしない。
+   - 末尾に空行 + 署名の抽出（この Phase の手順 1）で決めた署名を付ける。その署名に `🤖 Generated with [Claude Code](https://claude.com/claude-code)` の行が無ければ、署名の後ろに足す。
 
-5. 投稿後、実際の反映内容を取得して確認する。body の変数展開・引用崩れ等で意図と異なる内容が投稿されても、POST の成功応答からは検出できないため:
+5. 公開した後、実際の反映内容を取得して確認する。body の変数展開・引用崩れ等で意図と異なる内容が投稿されても、POST の成功応答からは検出できないため:
    ```bash
+   # インラインへの返信 ({reply_id} は返信を積んだときに返った databaseId)
    gh api repos/{owner}/{repo}/pulls/comments/{reply_id} --jq '.body'
+   # issue コメントでの返信 ({comment_id} は issue コメントを作ったときに返った id)
+   gh api repos/{owner}/{repo}/issues/comments/{comment_id} --jq '.body'
    ```
 
 ## Phase 6: 完了前の最終確認
@@ -159,4 +178,4 @@ description: >
 
 ## 注意事項
 
-- 返信はすべてのコメントに対して並列で送信してよい。
+- 返信（下書きに積む返信と issue コメント）は並列で送ってよい。

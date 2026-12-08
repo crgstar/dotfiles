@@ -27,6 +27,7 @@ setup.sh は環境 (`home`/`work`) を指定すると、以下の設定をそれ
 - setup.sh が jq で `base → common → (mods) → (spinner) → <env>` の順にマージして `.claude/settings.merged.json` に書き出し、`~/.claude/settings.json` にシンボリックリンク
 - 配列フィールド（permissions.allow 等）はマージ時に結合される（上書きではない）
 - IMPORTANT: `permissions.ask` など「対話セッション専用」の設定は base ではなく **common.json** に置く。base はクラウド routine がクローン先で project 設定として直読みするため、base に ask を置くと routine が `git push` 等で承認待ちに止まる。routine は setup.sh を通らず base だけ読むので、common 経由なら routine は ask 無し（自律実行）・ローカルは ask 維持を両立できる（Claude Code は配列スコープを union するので上位から ask を消せない＝base から除くのが唯一の手段）
+  - 例外: routine でも止めたい ask だけは base に置く（`gh api` の `--hostname` / `--input`。詳細は hook-permission.md の「GitHub への書き込みの方針」）
 
 ### CLAUDE.md
 

@@ -23,7 +23,8 @@ hook を新規追加・改修するとき、`permissions.allow` を触るとき�
 
 ## 典型パターン
 
-- 「デフォ allow + 危険なパターンだけ hook で ask/deny 格上げ」→ PreToolUse（実例: `escalate-unsafe-bash.sh`。`find -exec`/`-delete`・非 localhost 宛て `curl`・dotfiles 外の skills スクリプト実行・git の `--output` / `--upload-pack` 等を ask に格上げ。`--self-test` あり / `pr-comment-signature.sh`。後述）
+- 「デフォ allow + 危険なパターンだけ hook で ask/deny 格上げ」→ PreToolUse（実例: `escalate-unsafe-bash.sh`。`find -exec`/`-delete`・非 localhost 宛て `curl`・dotfiles 外の skills スクリプト実行・git の `--output` / `--upload-pack` 等を ask に格上げ。`--self-test` あり）
+- 「GitHub への書き込みを方針で allow / ask / deny に振り分ける」→ PreToolUse（`gh-write-policy.sh` ほか。後述「GitHub への書き込みの方針」）
 - 「デフォ ask + 安全なパターンだけ hook で allow に素通し」→ PermissionRequest（実例: `segment-allow.sh` / `scratchpad-rm-allow.sh`）
 
 hook handler には `if` フィールドで permission rule 構文の絞り込みを書ける（`"if": "Bash(rm *)"`）。1 handler に 1 ルールだけで `&&`/リスト構文は無い（複数条件は handler を分ける）。マッチしないときはプロセスを起動しないので、同じ matcher に用途別の handler を並べてよい。ただしコマンドがパースできないと fail open（`if` を無視して起動）するため、hook 側の判定は `if` に依存せず単独で完結させる。
@@ -260,6 +261,8 @@ cmux は Claude の起動時に `--settings` で PermissionRequest hook `cmux ho
 
 - 読み取りと判定できたら PreToolUse の `allow`。確認の手前で効くので PermissionRequest の競争に入らない。
   判定は PermissionRequest 側と同じ `evaluate_command`（git -C / git grep も同じ理由で PreToolUse で通る）
+- 読み取りでなければ、書き込みの方針 (`lib/gh-write-policy.sh` の `ghp_api_decide`。後述「GitHub への書き込みの方針」) で
+  allow / ask / deny / 差し戻しを決める。方針が判定しない形 (リポ外のエンドポイント・`--input` 等) だけが次の ask に進む
 - それ以外で **gh api が語として現れるコマンドは、どこに現れても `ask`**。heredoc の本文・コメント・
   grep のパターン・コミットメッセージも区別しない
   - **「実行しない形」を見分けて素通しする方式は採らないこと。** 2 度試して 2 度とも書き込みが素通りした
@@ -456,7 +459,7 @@ remote も同じ範囲に絞った (静的 allow の写しである safe-prefix 
 - `git grep` で新たなフラグを通したい → `is_safe_git_grep` のホワイトリストに追加。値を取るフラグを足すときは arity の解釈が要る点に注意 (現状は値を取らないフラグだけで閉じている)
 - git の add / commit / push を確認なしで通すリポを足す・外す → `.claude/hooks/git-write-allow.list` を書き換える。名前を公開できない非公開リポは `.claude/hooks/git-write-allow.private.list` に書く (リンク済みなら `./setup.sh` は要らない。非公開の一覧を初めて作ったときは要る)。`is_safe_git_c` のサブコマンド集合に add / commit / push を足さないこと (リポを見分けずに通ってしまう)
 - `is_safe_git_c` のサブコマンド集合に `grep` を足さないこと。あちらは「サブコマンドより後ろのオプションは検査しない」方針なので、足すと `git -C <path> grep -O'任意コマンド'` が素通りする
-- hook ロジック側の self-test: `bash .claude/hooks/segment-allow.sh --self-test`
+- hook ロジック側の self-test: `bash .claude/hooks/segment-allow.sh --self-test`。gh api の書き込みの判定を変えたら `bash .claude/hooks/gh-write-policy.sh --self-test` も回す
 - 派生規則側の self-test: `./setup.sh --self-test` (設定は書き換えない)。hook 側の self-test は SAFE_PREFIXES を自前で手書きしており実際の派生結果を見ないので、この 2 本は別物として両方回す。片方だけだと「hook だけが静的 allow より狭い」状態が緑で通る
 
 ## scratchpad-rm-allow.sh の許可条件
@@ -495,20 +498,88 @@ PreToolUse は PermissionRequest より先に発火するので、scratchpad の
 
 self-test: `bash .claude/hooks/rm-to-trash.sh --self-test`
 
-## pr-comment-signature.sh の格上げ条件
+## GitHub への書き込みの方針 (gh-write-policy)
 
-`respond-to-pr-review` / `review-comment` は返信・指摘の末尾に「空行 + Claude Code の署名」を必須としているが、スキルを経由せず `gh api` を直接叩くと規定を踏まずに投稿できてしまう。PreToolUse hook (`.claude/hooks/pr-comment-signature.sh`) が、コメント本文を送る `gh api` 呼び出しで署名を確認できないときだけ ask に格上げする。判定できないケース（本文ファイルを解決できない・入力 JSON を解釈できない）は pass ではなく ask に倒す。
+GitHub への書き込みは、手段 (`gh api` の REST / GraphQL・`gh pr`・`gh issue`・GitHub MCP) を問わず同じ方針で
+振り分ける。判定は `lib/gh-write-policy.sh` にまとめ、入口を 3 つ置く:
 
-対象とする投稿経路（**どれか 1 つでも落とすと一番よく使う経路が素通りする**）:
+| 入口 | 登録先 | 見るもの | 返す決定 |
+|---|---|---|---|
+| `segment-allow.sh` の `pretool_decision` | common (対話専用) | `gh api` | allow / ask / deny / 差し戻し |
+| `gh-write-policy.sh` | common (対話専用)。matcher は `Bash` と `mcp__github__.*` | `gh pr` / `gh issue`・MCP | allow / ask / deny / 差し戻し |
+| `pr-comment-signature.sh` | base (routine も読む) | `gh api`・`gh pr` / `gh issue` | deny だけ |
 
-- REST: パスに `/comments` / `/replies` / `/reviews` を含み、かつ本文フィールドを渡している呼び出し。本文フィールドは `body=` だけでなく PENDING レビューを作る `-F 'comments[][body]=...'` のようなネスト形も拾う（`review-comment` の既定の投稿経路がこの形）
-- GraphQL: `gh api graphql` で `mutation` と `body` を含む呼び出し（既存 PENDING レビューへ追記する `addPullRequestReviewThread` 等）。REST のパス判定に掛からないので別経路で見る。参照クエリは `mutation` が無いので対象外
+方針:
 
-`-F` / `--field` の `body=@file` だけがファイル参照なので、解決したファイルの中身を 1 件ずつ検査する（連結して見ると「どれか 1 つに署名があれば通る」抜けができる）。`-f` / `--raw-field` は `@` を展開せずリテラル `@path` を本文として送るため、ファイル参照として除外せずコマンド文字列側の署名確認に回す。
+- 本文を送る書き込みは、署名 (`Generated with [Claude Code]`) が無ければ deny。ask になる書き込みでも、署名の無い本文は deny。
+  署名と認めるのは、空行を除いた最後の 3 行の中にあるものだけ (`GHP_SIG_TAIL`)。途中に署名の文字列を含むファイル
+  (セッションのログなど) を、署名付きの本文として確認なしで出さないため。3 行あれば「Generated with の行 + 空行 + Co-Authored-By の行」も通る
+- 署名があれば allow。ただしレビューは下書き (PENDING) への書き込みだけ allow で、公開 (submit・`event` 付きの作成) と
+  下書きを経ないインラインコメント・返信は ask
+- PR の作成は下書き (`--draft` / `draft: true`) だけ allow。下書きでない PR と `--draft=false` は ask
+  (`--draft --draft=false` も ask。pflag は後に書いた値を使う)。本文をブラウザで人が書く `--web` は、本文が無くても deny にせず ask
+- 本文を送らない書き込みのうち、人に直接関係あるもの (人・チームへのレビュー依頼とその取り消し、担当者の変更、
+  `gh pr ready` / MCP の `draft: false`) は ask。Copilot へのレビュー依頼・タイトル・ラベル・マイルストーン・base・
+  close / reopen・スレッドの resolve・sub-issue・`gh pr ready --undo`・下書きのレビューの破棄は allow
+- allow の操作と ask の操作が 1 回の呼び出しに混ざれば ask。何をする書き込みか読み分けられない gh api の書き込みも ask
+- マージなど PR・issue・コメント以外の書き込みは方針の対象外 (gh api はリポ配下なら ask、`gh pr merge` と MCP は判定しない)
 
-`gh api` 以外の投稿経路（`gh pr comment` / `gh pr review` / `gh issue comment`）は現状カバーしていない。
+判定の要点:
 
-self-test: `bash .claude/hooks/pr-comment-signature.sh --self-test`
+- **allow を返すのは、形を確実に読めるときだけ** (`ghp_shape_ok`)。区切り・リダイレクト・展開を含まない単純なコマンド 1 つで、
+  クォート外は英数字と `_ . / : = @ , + % -`・空白だけ、`{owner}` 形のプレースホルダはクォート外のカンマが無いときだけ。
+  クォート内の改行・ダブルクォート内の `$` `` ` `` `\` `!`・空のクォートも落とす。gh api の節に書いたとおり、bash の構文を
+  自前で読み違えると書き込みが素通りするので、読める形を狭く決め、外れたら allow にしない
+- **本文を読めない書き込みは 1 回だけ差し戻す。** 本文の渡し方がヒアドキュメント・`$(cat ...)`・区切りを含む複合コマンド・
+  読めないファイル・`--body-file -`・`--fill` だと、1 回目は deny で「`-F body=@<ファイル>` / `--body-file <ファイル>` の単独コマンドで
+  出し直して」と返し、同じコマンドの 2 回目は ask にする。印は split gate と同じ `split_gate_claim` で
+  `${TMPDIR}/claude-gh-write-redirect/<session_id>` に置き、入口どうしで共有する (同じコマンドを 2 つの hook が続けて差し戻さないため)。
+  もともと ask になる書き込み (`event` 付きのレビュー・人へのレビュー依頼など) は、読めない形でも差し戻さず ask。
+  `event` はフィールド (`event=`)・GraphQL の引数 (`event:`)・パス (`/events`) の形だけを見る。読めない形のコマンドは、
+  クォートを外して gh の大小文字を問わずに見る (bash は `"gh" api` や `GH api` も gh として実行する)。
+  案内した形がこの hook に止められないことは self-test で固定してある
+- 本文ファイル (`-F body=@<file>` / `--body-file <file>`) は hook 入力の `cwd` から解決して中身を見る。`-f body=@x` は
+  gh が `@` を展開しないリテラルなので、その文字列を本文として見る
+- **gh api は白名簿で読む。** エンドポイントとメソッドごとに受け付けるフィールドを列挙し、知らないフィールド・同じフィールドの
+  重複・本文以外を `@file` で読む形・クエリ文字列は ask。GraphQL は mutation 1 つだけを、mutation ごとの白名簿 (`_ghp_gql_rule`) で読む。
+  文書内の文字列リテラルは ID の文字だけを許し、本文を文書に直書きした形は読めない形として差し戻す
+- 白名簿で読み切れない gh api の書き込み (読めないオプション・Accept 以外のヘッダ・クエリ文字列・URL で書いたエンドポイント) でも、
+  本文に署名を求めるエンドポイント (リポの `issues` / `pulls` の下、パスに `comments` / `replies` / `%` を含むもの、`graphql`) で
+  本文のフィールド (`body` / `xxx[body]`) に署名が無ければ deny (`_ghp_api_deny_unsigned_body`)。それ以外は ask のまま。
+  ask で止めるだけだと、base の `pr-comment-signature.sh` (deny しか返さない) を通る routine では署名の無い本文が出ていく
+- 白名簿に無いエンドポイントでも、コメントを書く呼び出し (パスに `comments` / `replies` を含む。コミットや team discussion への
+  コメント) は本文の署名を見て、無ければ deny、あれば ask。リリースノートなどコメント以外の本文は方針の対象外なので見ない
+- gh の前の環境変数の代入・`command` / `env` などの前置き・パス付きの gh (`/opt/homebrew/bin/gh`) は外して読むが、allow にはしない
+  (`GH_REPO` / `GH_HOST` / `GH_TOKEN` で行き先や認証が変わりうるため)。外さないと gh として読めず、署名の無い本文が素通しになる。
+  前置きのオプション (`env -u X`・`sudo -u me`・`time -p`) も外す
+- 同じ理由で、表記の揺れも揃えて読むが allow にはしない。メソッド (`-X post`・`--method=Post`・`-X=POST`) は大文字に揃える。
+  `gh pr -R o/r comment …` のようにサブコマンドの前に置いた `-R` / `--repo` は、後ろへ回して読んだうえで ask
+- 下書きのレビューへの書き込み (`addPullRequestReviewThread` / `addPullRequestReviewThreadReply`) は、宛先のレビューが PENDING で
+  自分のものかを GitHub に問い合わせる (10 秒で打ち切り)。問い合わせられなければ ask。`pr-comment-signature.sh` は deny しか
+  返さないので問い合わせない (`GHP_NO_REMOTE=1`)
+- MCP は `tool_input` を jq で読み、方針の対象になるツールだけ判定する (`merge_pull_request` 等は判定しない)
+
+base と静的ルール:
+
+- `pr-comment-signature.sh` が deny しか返さないのは、routine (setup.sh を通らず base だけ読む) の書き込みを確認待ちで止めないため。
+  読めない形と `--web` (本文をブラウザで人が書く) も、ここでは素通しになる
+- 静的 ask の `Bash(gh api *--hostname*)` / `Bash(gh api *--input*)` は、CLAUDE.md の「ask は common に置く」の例外として base に置く。
+  送信先の差し替えとボディ丸ごとの送信は routine でも止める
+- 静的 ask の `Bash(gh api *=@*)` (base) と `Bash(gh pr create *)` (common) は外して hook に移した。静的ルールには「署名があれば allow」
+  「下書きなら allow」の例外を書けないため。hook が異常終了したときの歯止めは無い
+
+限界:
+
+- `gh pr edit` などの書き込みの語や、gh api と本文のフィールド (`-f body=` 等。GraphQL の `body:` は `mutation` があるときだけ) が
+  読めない形のコマンド (パイプ・複合・ヒアドキュメント) に現れると、grep のパターンや文書でも 1 回差し戻す (2 回目は ask)。
+  gh api の語と同じく、実行されるかは読み分けない
+- 読めない形のコマンドで本文そのものに `event=` / `event:` を含むと、もともと ask の書き込みと読み、差し戻さずに ask にする
+- 本文ファイルの場所は制限しない。末尾に署名があるファイルなら、どこにあっても確認なしで GitHub へ出る。
+  署名は行の中の部分一致で見るので、最後の 3 行のどれかに署名の文字列を含むファイル (JSONL のログなど) も署名付きと読む
+- 変数・alias・スクリプトの中の gh は拾えない (gh api の節の限界と同じ)
+
+self-test: `bash .claude/hooks/gh-write-policy.sh --self-test` (ライブラリの判定と hook の入口) /
+`bash .claude/hooks/pr-comment-signature.sh --self-test`。gh api の入口は segment-allow.sh の self-test が見る。
 
 ## memory-guide-gate.sh の差し戻し条件
 

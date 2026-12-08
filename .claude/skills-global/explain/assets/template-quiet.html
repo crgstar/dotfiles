@@ -1,0 +1,297 @@
+<!--
+  explain スキルのテンプレート（余白の型）。.local/<名前>.html に写して埋める。
+  - 見出しは <h2 id="..."><span class="no">1</span>章の名前</h2> の形にする。左の目次は h2 / h3 から自動で作られる
+  - 章と節の頭（用語集を除く）に要点を 1 文（p.key）。補足は .aux。結論は .concl の dl（dt に項目名）。用語集は dl.gloss
+  - 印（.mark）の言葉は題材に合わせて替える（調べた結果なら 実測 / 推定 / 推測、コードの説明なら テストあり / コードから など）
+  - 図は .fig（題は .ttl）。Mermaid は pre.mermaid に書く（ラベルに [] {} を直接書かない）
+  - 書体とライト／ダークは左の欄で選べる。既定は Noto Sans JP と、OS の設定
+  - 使わない部品の見本は消す。部品を足すときは、この型の枠・線・色の使い方にそろえる
+-->
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__タイトル__</title>
+<script>
+(() => {
+  // 描く前にライト／ダークと書体を決める。選んだものはこのブラウザに覚えさせる
+  const r = document.documentElement;
+  let t = null, f = null;
+  try { t = localStorage.getItem('explain-theme'); f = localStorage.getItem('explain-font'); } catch (e) {}
+  r.dataset.theme = t === 'light' || t === 'dark' ? t : (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+  if (f) r.style.setProperty('--sans', f);
+})();
+</script>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;700&family=BIZ+UDPGothic:wght@400;700&family=IBM+Plex+Sans+JP:wght@400;700&display=swap">
+<style>
+* { box-sizing: border-box; }
+/* スクロールバーや select の選択肢もライト／ダークに合わせる */
+:root { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+html { --sans: "Noto Sans JP", "Hiragino Kaku Gothic ProN", sans-serif; --mono: ui-monospace, SFMono-Regular, Menlo, monospace; }
+body { margin: 0; padding: 24px 16px 48px; background: var(--bg); color: var(--fg); font: 12px/1.6 var(--sans); }
+a { color: var(--link); }
+:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+.layout { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 28px; max-width: 1400px; margin: 0 auto; }
+main { max-width: 1100px; min-width: 0; }
+
+/* 左の欄：書体とライト／ダーク、目次 */
+.side { position: sticky; top: 16px; align-self: start; max-height: calc(100vh - 32px); overflow-y: auto; font-size: 13px; line-height: 1.5; border-right: 1px solid var(--line); padding: 4px 12px 4px 0; }
+.side .lbl { display: block; font-size: 12px; color: var(--muted); margin: 0 0 4px; }
+.side .view { margin: 0 0 14px; padding: 0 0 12px; border-bottom: 1px solid var(--line); }
+.side select { width: 100%; font: inherit; font-size: 12px; color: var(--fg); background: var(--bg); border: 1px solid var(--line); padding: 3px 6px; margin: 0 0 8px; }
+.side .th { display: flex; gap: 6px; }
+.side button { font: inherit; font-size: 12px; color: var(--fg); background: var(--bg); border: 1px solid var(--line); padding: 2px 10px; cursor: pointer; }
+.side button[aria-pressed="true"] { background: var(--fg); color: var(--bg); border-color: var(--fg); }
+.side nav a { display: block; color: var(--fg); text-decoration: none; padding: 3px 8px; }
+.side nav a .no { margin-right: 6px; }
+.side nav a.l3 { padding-left: 24px; font-size: 11px; color: var(--muted); }
+.side .rel { margin: 14px 0 0; padding: 12px 0 0; border-top: 1px solid var(--line); font-size: 12px; }
+
+/* 文字の強弱：題・章・節、要点・本文・補足 */
+h1 { font-size: 24px; line-height: 1.4; margin: 0 0 12px; }
+h2 { font-size: 22px; line-height: 1.4; margin: 44px 0 10px; scroll-margin-top: 12px; }
+h3 { font-size: 20px; line-height: 1.4; margin: 30px 0 8px; scroll-margin-top: 12px; }
+h2 .no, h3 .no { margin-right: 10px; }
+.key { font-size: 13px; font-weight: 700; line-height: 1.6; margin: 6px 0 12px; }
+p { margin: 6px 0; }
+ul, ol { margin: 4px 0 12px; padding-left: 1.25em; line-height: 1.55; }
+li + li { margin-top: 3px; }
+li ul, li ol { margin: 2px 0 0; padding-left: 1.2em; }
+.aux { font-size: 10px; color: var(--muted); }
+p.aux { margin: 4px 0 14px; }
+b, strong { font-weight: 700; }
+th, summary, .mark, .fig > .ttl { font-weight: 400; }
+
+/* 結論の枠：dt に項目名、dd に中身 */
+.concl { margin: 12px 0 10px; }
+.concl dl { display: grid; grid-template-columns: 9em 1fr; margin: 0; }
+.concl dt { font-weight: 700; }
+.concl dd { margin: 0; }
+.concl dd > ul { margin: 0; }
+
+/* 図：枠は文字と同じ色。題を上に置く */
+.fig { overflow-x: auto; border: 1px solid var(--fg); padding: 10px; margin: 8px 0 4px; }
+.fig > .ttl { font-size: 14px; margin: 0 0 10px; }
+pre.mermaid { margin: 0; background: none; border: 0; padding: 0; font-family: "Noto Sans JP", "Hiragino Kaku Gothic ProN", sans-serif; }
+pre.mermaid svg { display: block; max-width: 100%; height: auto; }
+.mermaid foreignObject div { font-family: "Noto Sans JP", "Hiragino Kaku Gothic ProN", sans-serif !important; }
+
+/* 表・対照・折りたたみ・コード */
+.scroll { overflow-x: auto; margin: 8px 0; }
+table { border-collapse: collapse; width: 100%; font-size: 11px; }
+th, td { padding: 6px 8px; text-align: left; vertical-align: top; }
+.pair { display: grid; grid-template-columns: 1fr 1fr; margin: 8px 0; }
+.pair h4 { font-size: inherit; margin: 0 0 6px; }
+details { margin: 8px 0; }
+summary { cursor: pointer; }
+code { font: 11px/1.4 var(--mono); background: var(--head); padding: 1px 4px; }
+pre { font: 11px/1.5 var(--mono); overflow-x: auto; padding: 10px 12px; margin: 8px 0; }
+pre code { background: none; padding: 0; }
+dl.gloss { display: grid; grid-template-columns: 11em 1fr; gap: 6px 14px; margin: 8px 0; }
+dl.gloss dt { color: var(--muted); }
+dl.gloss dd { margin: 0; }
+
+/* 印：事実の種類など。色で意味を分ける */
+.mark { white-space: nowrap; }
+.mark.ok { color: var(--ok); }
+.mark.hold { color: var(--hold); }
+.mark.warn { color: var(--warn); }
+.mark.info { color: var(--info); }
+
+@media (max-width: 960px) {
+  .layout { display: block; }
+  .side { position: static; max-height: none; border-right: 0; border-bottom: 1px solid var(--line); padding: 0 0 12px; margin: 0 0 16px; }
+  .pair, .concl dl, dl.gloss { grid-template-columns: 1fr; }
+  dl.gloss dd { margin-bottom: 6px; }
+}
+
+/* 余白の型：枠は図だけにし、色は事実の種類と推奨にだけ使う。章番号は左の余白に出す */
+:root {
+  --bg: #ffffff; --fg: #25282b; --muted: #676e75; --line: #d7dadd; --head: #f2f3f4; --link: #2c5c8f;
+  --ok: #246a3b; --hold: #7d5400; --warn: #9a2f26; --info: #2c5c8f;
+}
+:root[data-theme="dark"] {
+  --bg: #1d1f21; --fg: #e2e4e6; --muted: #9aa1a7; --line: #3a3f44; --head: #26292c; --link: #9cc0e7;
+  --ok: #8ccb9f; --hold: #d7b26a; --warn: #e78f87; --info: #9cc0e7;
+}
+main { padding-left: 64px; }
+h2, h3 { position: relative; }
+h2 { margin-top: 56px; }
+h2 .no, h3 .no { position: absolute; right: calc(100% + 14px); margin: 0; color: var(--muted); font-weight: 400; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.side nav a .no { color: var(--muted); }
+.side nav a.on { box-shadow: inset 2px 0 0 var(--fg); }
+.concl { background: var(--head); padding: 18px 22px; }
+.concl dl { gap: 6px 12px; }
+.fig { border-radius: 4px; }
+th { color: var(--muted); border-bottom: 1px solid var(--fg); }
+td { border-bottom: 1px solid var(--line); }
+tr:last-child td { border-bottom: 0; }
+.pair { gap: 16px; }
+.pair > div { background: var(--head); padding: 10px 12px; }
+.pair h4 { color: var(--muted); font-weight: 400; }
+details { border-top: 1px solid var(--line); padding: 8px 0 0; }
+code { border-radius: 3px; }
+pre { background: var(--head); }
+@media (max-width: 960px) {
+  main { padding-left: 0; }
+  h2 .no, h3 .no { position: static; margin-right: 8px; }
+}
+</style>
+</head>
+<body>
+<div class="layout">
+<aside class="side">
+  <div class="view">
+    <label class="lbl" for="font-pick">書体</label>
+    <select id="font-pick"><option value='"Noto Sans JP", "Hiragino Kaku Gothic ProN", sans-serif'>Noto Sans JP</option><option value='"BIZ UDPGothic", "Hiragino Kaku Gothic ProN", sans-serif'>BIZ UDPゴシック</option><option value='"IBM Plex Sans JP", "Hiragino Kaku Gothic ProN", sans-serif'>IBM Plex Sans JP</option><option value='"Hiragino Sans", "Hiragino Kaku Gothic ProN", sans-serif'>ヒラギノ角ゴシック</option><option value='-apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif'>システムの既定</option></select>
+    <div class="th"><button type="button" data-theme="light">ライト</button><button type="button" data-theme="dark">ダーク</button></div>
+  </div>
+  <p class="lbl">目次</p>
+  <nav id="toc" aria-label="目次"></nav>
+  <!-- 複数の HTML に分けたときだけ使う
+  <div class="rel"><p class="lbl">関連</p><a href="./other.html">__別の資料の名前__</a></div>
+  -->
+</aside>
+<main>
+<h1>__タイトル__</h1>
+
+<div class="concl">
+  <dl>
+    <dt>__項目名__</dt>
+    <dd><ul><li>__この資料で分かること・決めることを短く__</li><li>__2 つ目__</li></ul></dd>
+    <dt>__項目名__</dt>
+    <dd><ul><li>__要点__<ul><li>__その中身__</li></ul></li></ul></dd>
+  </dl>
+</div>
+
+<h2 id="s1"><span class="no">1</span>__章の名前__</h2>
+<p class="key">__この章で言いたいことを 1 文で__</p>
+<ul>
+  <li>__本文。条件や理由が 2 つ以上ある文は箇条書きにする__</li>
+  <li>__2 つ目__<ul><li>__中身__</li></ul></li>
+</ul>
+<div class="fig">
+  <p class="ttl">__図の題__</p>
+  <pre class="mermaid">
+flowchart LR
+  A["入力"] --> B["処理"]
+  B --> C["出力"]
+  </pre>
+</div>
+<p class="aux">__補足。読み飛ばしても筋が通るものだけ__</p>
+
+<h3 id="s1-1"><span class="no">1.1</span>__節の名前__</h3>
+<p class="key">__この節で言いたいことを 1 文で__</p>
+<div class="scroll"><table>
+  <thead><tr><th>__列__</th><th>__列__</th><th>__列__</th></tr></thead>
+  <tbody>
+    <tr><td>__行__</td><td><span class="mark ok">__実測__</span> __中身__</td><td><span class="mark hold">__推定__</span> __中身__</td></tr>
+    <tr><td>__行__</td><td><span class="mark warn">__推測__</span> __中身__</td><td>__中身__</td></tr>
+  </tbody>
+</table></div>
+
+<h3 id="s1-2"><span class="no">1.2</span>__節の名前__</h3>
+<div class="pair">
+  <div><h4>__世間一般の使い方__</h4><pre><code>// __例__</code></pre></div>
+  <div><h4>__このリポジトリでの使われ方__</h4><pre><code>// __例__</code></pre></div>
+</div>
+<details><summary>__折りたたむ補足の題__</summary><ul><li>__中身__</li></ul></details>
+
+<h2 id="s2"><span class="no">2</span>__章の名前__</h2>
+<p class="key">__この章で言いたいことを 1 文で__</p>
+<p>__本文__ <code>__code__</code></p>
+
+<h2 id="glossary"><span class="no">3</span>用語集</h2>
+<dl class="gloss">
+  <dt>__語__</dt><dd>__意味。コードでの名前があれば <code>__名前__</code> も添える__</dd>
+  <dt>__語__</dt><dd>__意味__</dd>
+</dl>
+</main>
+</div>
+<script>
+(() => {
+  const r = document.documentElement;
+  // 書体
+  const sel = document.getElementById('font-pick');
+  const cur = r.style.getPropertyValue('--sans').trim();
+  if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
+  sel.addEventListener('change', () => {
+    r.style.setProperty('--sans', sel.value);
+    try { localStorage.setItem('explain-font', sel.value); } catch (e) {}
+  });
+  // ライト／ダーク。図（Mermaid）は描き直す
+  const btns = [...document.querySelectorAll('.side .th button')];
+  const sync = () => btns.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.theme === r.dataset.theme)));
+  btns.forEach((b) => b.addEventListener('click', () => {
+    r.dataset.theme = b.dataset.theme;
+    try { localStorage.setItem('explain-theme', b.dataset.theme); } catch (e) {}
+    sync();
+    document.dispatchEvent(new Event('explain-theme'));
+  }));
+  sync();
+  // 目次：本文の h2 / h3（id と <span class="no"> 付き）から作り、読んでいる節に印を付ける
+  const nav = document.getElementById('toc');
+  const heads = [...document.querySelectorAll('main h2[id], main h3[id]')];
+  const links = heads.map((h) => {
+    const a = document.createElement('a');
+    a.href = '#' + h.id;
+    a.innerHTML = h.innerHTML;
+    if (h.tagName === 'H3') a.className = 'l3';
+    nav.appendChild(a);
+    return a;
+  });
+  const mark = () => {
+    let i = 0;
+    heads.forEach((h, j) => { if (h.getBoundingClientRect().top <= 80) i = j; });
+    // 最後の章が短いと見出しが上まで来ないので、下端まで読んだら最後の見出しに印を付ける
+    if (scrollY > 0 && innerHeight + scrollY >= document.documentElement.scrollHeight - 2) i = heads.length - 1;
+    links.forEach((a, j) => a.classList.toggle('on', j === i));
+  };
+  addEventListener('scroll', mark, { passive: true });
+  mark();
+})();
+</script>
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.esm.min.mjs';
+// 色はページの色（CSS 変数）から取り、ライト／ダークを切り替えたら描き直す。
+// 書体は計測と描画をそろえるため、書体の選択に関わらず固定する（ずれると日本語のラベルが見切れる）
+const FONT = '"Noto Sans JP", "Hiragino Kaku Gothic ProN", sans-serif';
+// Mermaid は load で既定の設定のまま自分で描き始め、書体を待つ下の描画と重なるので、先に止める
+mermaid.initialize({ startOnLoad: false });
+const nodes = [...document.querySelectorAll('pre.mermaid')];
+nodes.forEach((n) => { n.dataset.src = n.textContent; });
+const v = (k) => getComputedStyle(document.documentElement).getPropertyValue(k).trim();
+const draw = async () => {
+  if (!nodes.length) return;
+  nodes.forEach((n) => { n.removeAttribute('data-processed'); n.textContent = n.dataset.src; });
+  mermaid.initialize({
+    startOnLoad: false,
+    // 既定の図の id は Date.now() なので、同じミリ秒に描いた図どうしが同じ id になり、図が別の枠に入る
+    deterministicIds: true,
+    theme: 'base',
+    fontFamily: FONT,
+    themeVariables: {
+      darkMode: document.documentElement.dataset.theme === 'dark',
+      fontFamily: FONT, fontSize: '12px',
+      background: v('--bg'), textColor: v('--fg'),
+      primaryColor: v('--bg'), primaryTextColor: v('--fg'), primaryBorderColor: v('--fg'),
+      secondaryColor: v('--head'), tertiaryColor: v('--head'), lineColor: v('--fg'), edgeLabelBackground: v('--bg'),
+      // シーケンス図の注記。指定しないと Mermaid の黄色のままになる
+      noteBkgColor: v('--head'), noteTextColor: v('--fg'), noteBorderColor: v('--line'),
+    },
+    flowchart: { useMaxWidth: false, htmlLabels: true, padding: 16 },
+    sequence: { useMaxWidth: false },
+  });
+  await mermaid.run({ nodes });
+};
+// 描画は 1 つずつ順に行う。重なると、前の描画が書いた SVG を次の描画が図の元の文として読み、構文エラーの図になる。
+// 図の文の誤りで止めない（止めるとライト／ダークを切り替えても描き直さなくなる）
+let queue = document.fonts.ready;
+const redraw = () => { queue = queue.then(draw).catch((e) => console.error(e)); };
+document.addEventListener('explain-theme', redraw);
+redraw();
+</script>
+</body>
+</html>

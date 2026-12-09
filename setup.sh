@@ -23,13 +23,14 @@ TARGETS=(
   "cmux-pill:cmux のサイドバーピル塗り替え常駐 (launchd)"
   "cmux-sidebars:cmux の自作サイドバー (cmux/sidebars/my-btop.js) を ~/.config/cmux/sidebars へ"
   "karabiner:Karabiner-Elements のルール (karabiner/rules/*.json) を karabiner.json へ差し込む"
+  "cc-voice-ptt:Space 長押しの音声入力 (cc-voice-ptt) の worker を通常の優先度で起動する常駐 (launchd)"
   "prefixes:segment-allow.prefixes を permissions.allow から再生成 (claude-settings の後)"
   "mcp:mcp/ 配下のヘルパーをリンクし、settings.local/<env>.json の mcpServers を ~/.claude.json へマージ"
 )
 
 # why: launchd や ~/Library 配下のパスを前提にするターゲット。
 #      TARGETS に macOS 前提のものを足したら、ここにも足すこと (足し忘れると Linux の全実行で macOS 専用の処理が走る)
-MACOS_ONLY_TARGETS=" reflect cmux-config cmux-pill "
+MACOS_ONLY_TARGETS=" reflect cmux-config cmux-pill cc-voice-ptt "
 
 usage() {
   cat <<'EOF'
@@ -1212,6 +1213,35 @@ target_karabiner() {
     fi
     rm -f "$tmp"
   done
+}
+
+target_cc_voice_ptt() {
+  # why Karabiner が無ければ登録しない: cc-voice-ptt を呼ぶのは Karabiner のルールだけなので、
+  #   常駐させても使われない
+  if [ ! -f "$HOME/.config/karabiner/karabiner.json" ]; then
+    # why 登録済みなら外す: LaunchAgents 配下の plist はログイン時に自動ロードされるので、
+    #   Karabiner を消した後も使われない serve が常駐し続ける
+    launchctl bootout "gui/$(id -u)/com.crgstar.cc-voice-ptt" 2>/dev/null || true
+    if [ -L "$HOME/Library/LaunchAgents/com.crgstar.cc-voice-ptt.plist" ]; then
+      rm -f "$HOME/Library/LaunchAgents/com.crgstar.cc-voice-ptt.plist"
+      echo "撤去: Karabiner-Elements が無いため com.crgstar.cc-voice-ptt.plist を外しました"
+    fi
+    echo "skip: Karabiner-Elements が入っていないため com.crgstar.cc-voice-ptt は登録しません"
+    return
+  fi
+  # why ここでも本体をリンクする: plist が指す ~/.local/bin/cc-voice-ptt は target_bin が張るので、
+  #   --only cc-voice-ptt 単独だと exec できない job を登録してしまう
+  link_file "$DOTFILES_DIR/bin/cc-voice-ptt" "$HOME/.local/bin/cc-voice-ptt"
+  link_file "$DOTFILES_DIR/launchd/com.crgstar.cc-voice-ptt.plist" \
+            "$HOME/Library/LaunchAgents/com.crgstar.cc-voice-ptt.plist"
+  # why 毎回 bootout→bootstrap: plist と serve 本体の変更を反映させる最短手順。未ロード時の bootout 失敗は無視してよい。
+  #   起動済みの worker は serve と別のセッションで動くので、serve を上げ直しても止まらない
+  launchctl bootout "gui/$(id -u)/com.crgstar.cc-voice-ptt" 2>/dev/null || true
+  if launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.crgstar.cc-voice-ptt.plist" 2>/dev/null; then
+    echo "launchd: com.crgstar.cc-voice-ptt を登録しました (常駐)"
+  else
+    echo "警告: com.crgstar.cc-voice-ptt の launchctl bootstrap に失敗しました"
+  fi
 }
 
 # why: segment-allow.sh の safe-prefix を静的 allow から派生させる。

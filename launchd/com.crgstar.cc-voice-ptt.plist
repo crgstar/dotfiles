@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.crgstar.cc-voice-ptt</string>
+    <!-- why zsh -c 経由: launchd は ProgramArguments 内の $HOME や ~ を展開しない -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/zsh</string>
+        <string>-c</string>
+        <string>exec "$HOME/.local/bin/cc-voice-ptt" serve</string>
+    </array>
+    <!-- why Interactive: Karabiner から直接起動した worker は Karabiner と同じ低い優先度で動き、
+         マシンが混むと録音キーの間隔が空いて録音が止まる。Interactive の job とその子は
+         通常のアプリと同じ優先度で動く (Standard や未指定では Karabiner と同じ低い優先度) -->
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <!-- why ThrottleInterval: 起動直後に落ち続ける場合に、再起動を繰り返してログを溢れさせない -->
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+</dict>
+</plist>

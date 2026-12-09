@@ -12,6 +12,10 @@
 #      そこまでの文字起こしだけが送信されるのを防ぐため。Space を本当に離したかはこのスクリプトしか知らない。
 # why: Karabiner は shell_command の実行中に次の shell_command が来ると前者を強制終了するので、
 #      録音の処理は切り離した worker に任せて即座に戻る。
+# why: worker は常駐の serve に起動してもらう。Karabiner から起動したプロセスは Karabiner と同じ低い優先度
+#      (QoS utility) で動き、マシンが混むと録音キーの間隔が 200ms を超えて録音が止まる。serve は launchd に
+#      ProcessType Interactive で登録する (launchd/com.crgstar.cc-voice-ptt.plist) ので通常の優先度で動き、
+#      そこから起動した worker も同じ優先度になる。serve が動いていないときは start が直接起動する
 set -u
 
 export PATH="/Applications/cmux.app/Contents/Resources/bin:$HOME/.nix-profile/bin:/usr/bin:/bin"
@@ -37,6 +41,8 @@ if [ "${1:-}" = start ]; then
 fi
 
 LOG="$STATE_DIR/log"
+# serve が worker の起動を受け付ける名前付きパイプ。1 行が 1 件で「token<TAB>CC_VOICE_PTT_TARGET の値」
+SPAWN_FIFO="$STATE_DIR/spawn.fifo"
 HUD_PID="$STATE_DIR/hud.pid"
 PTT_KEY="ctrl+q"
 TAP_REC_MARK="REC · tap to send"
@@ -696,6 +702,65 @@ detach() {
   perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' -- "$0" __worker "$1" </dev/null >>"$LOG" 2>&1 &
 }
 
+# 常駐して、$SPAWN_FIFO に届いた 1 行ごとに worker を起動する。argv: パイプのパス, このスクリプトのパス, ログ
+SERVE_PL=$(cat <<'EOF'
+use strict; use warnings;
+use POSIX qw(setsid mkfifo _exit);
+use Fcntl;
+my ($fifo, $script, $log) = @ARGV;
+sub note {
+  open(my $fh, '>>', $log) or return;
+  my @t = localtime;
+  printf $fh "%04d-%02d-%02d %02d:%02d:%02d [%d] serve: %s\n", $t[5] + 1900, $t[4] + 1, @t[3, 2, 1, 0], $$, $_[0];
+  close $fh;
+}
+unless (-p $fifo) { unlink $fifo; mkfifo($fifo, 0600) or do { note("cannot create $fifo: $!"); exit 1 } }
+# 自分でも書き込み側として開いておき、start が書いて閉じるたびに EOF で読み終わらないようにする
+sysopen(my $in, $fifo, O_RDWR) or do { note("cannot open $fifo: $!"); exit 1 };
+$SIG{CHLD} = 'IGNORE'; # 終わった worker を待たずに片付ける
+note('ready, pri=' . (`ps -o pri= -p $$` =~ s/\s//gr));
+while (my $line = <$in>) {
+  chomp $line;
+  my ($token, $target) = split /\t/, $line, 2;
+  # worker の引数と環境変数にそのまま渡すので、start が書く形以外は捨てる
+  unless (defined $token && $token =~ /\A\d+\.\d+\z/ && defined $target && $target =~ /\A(?:[\w:-]+ [\w:-]+)?\z/) {
+    note('ignored a malformed request');
+    next;
+  }
+  my $pid = fork;
+  if (!defined $pid) { note("fork failed: $!"); next }
+  next if $pid;
+  $SIG{CHLD} = 'DEFAULT'; # 無視の設定は exec の後も残り、worker の wait が子の終わりを受け取れなくなる
+  setsid();
+  if ($target eq '') { delete $ENV{CC_VOICE_PTT_TARGET} } else { $ENV{CC_VOICE_PTT_TARGET} = $target }
+  open STDIN, '<', '/dev/null'; open STDOUT, '>>', $log; open STDERR, '>&', \*STDOUT;
+  { exec $script, '__worker', $token };
+  _exit(127);
+}
+EOF
+)
+
+# serve に worker の起動を頼む。serve が動いていない (パイプの読み手がいない) ときは待たずに失敗する
+# why 形をここでも見る: serve は形の違う依頼を黙って捨て、頼んだ側は受け付けられたと思って直接起動もしない。
+#      serve と同じ形 (SERVE_PL の検査) でなければ頼まずに失敗し、直接起動に回す
+request_worker() {
+  perl -MFcntl -e '
+    my ($fifo, $token, $target) = @ARGV;
+    $token =~ /\A\d+\.\d+\z/ && $target =~ /\A(?:[\w:-]+ [\w:-]+)?\z/ or exit 1;
+    -p $fifo or exit 1;
+    sysopen(my $fh, $fifo, O_WRONLY | O_NONBLOCK) or exit 1;
+    my $msg = "$token\t$target\n";
+    my $n = syswrite($fh, $msg);
+    exit(defined $n && $n == length $msg ? 0 : 1);' "$SPAWN_FIFO" "$1" "${CC_VOICE_PTT_TARGET:-}"
+}
+
+# worker を通常の優先度で起動する。serve に頼めなければ、ここから直接起動する (Karabiner と同じ低い優先度になる)
+launch() {
+  request_worker "$1" && return
+  log "start: cc-voice-ptt serve did not take the request (not running, or CC_VOICE_PTT_TARGET is not \"<workspace> <surface>\"); starting the worker directly at Karabiner's lower priority"
+  detach "$1"
+}
+
 self_test() {
   local fails=0
   check() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1 (want [$2], got [$3])"; fails=$((fails + 1)); fi; }
@@ -815,6 +880,32 @@ self_test() {
   check "resend: long after release"  1 "$(rc may_resend 10000 5000)"
   check "resend: at the window"       1 "$(rc may_resend 10000 7000)"
   check "resend: never released"      1 "$(rc may_resend 10000 '')"
+
+  # serve の取り次ぎ。本物の worker の代わりに、受け取った引数と環境変数を書き出すだけのスクリプトを起動させる
+  local tmp serve_pid i
+  tmp=$(mktemp -d)
+  printf '#!/bin/bash\necho "$1 $2 [${CC_VOICE_PTT_TARGET:-}]" >>"%s/got"\n' "$tmp" >"$tmp/fake"
+  chmod +x "$tmp/fake"
+  # 呼び出し元に CC_VOICE_PTT_TARGET があっても、受け取った値だけが渡ることを見る
+  CC_VOICE_PTT_TARGET="LEAK X" perl -e "$SERVE_PL" "$tmp/spawn.fifo" "$tmp/fake" "$tmp/log" &
+  serve_pid=$!
+  for i in $(seq 40); do grep -q 'serve: ready' "$tmp/log" 2>/dev/null && break; nap 0.05; done
+  got() { for i in $(seq 40); do [ "$({ wc -l <"$tmp/got"; } 2>/dev/null || echo 0)" -ge "$1" ] && break; nap 0.05; done; tail -n 1 "$tmp/got" 2>/dev/null; }
+  check "serve: request accepted"     0 "$(SPAWN_FIFO=$tmp/spawn.fifo CC_VOICE_PTT_TARGET="W1 S1" rc request_worker 11.22)"
+  check "serve: passes the target"    "__worker 11.22 [W1 S1]" "$(got 1)"
+  check "serve: no target"            "__worker 33.44 []" "$(SPAWN_FIFO=$tmp/spawn.fifo CC_VOICE_PTT_TARGET='' request_worker 33.44; got 2)"
+  check "serve: odd target -> not accepted" 1 "$(SPAWN_FIFO=$tmp/spawn.fifo CC_VOICE_PTT_TARGET='A B C' rc request_worker 12.34)"
+  # why kill -0 で確かめてから書く: 読み手の serve が落ちていると、パイプへの書き込みが返らず self-test が止まる
+  kill -0 "$serve_pid" 2>/dev/null && printf 'x;y\t\n55.66\tA B C\n' >"$tmp/spawn.fifo"
+  SPAWN_FIFO=$tmp/spawn.fifo CC_VOICE_PTT_TARGET='' request_worker 77.88
+  check "serve: drops malformed"      "__worker 77.88 []" "$(got 3)"
+  check "serve: malformed logged"     2 "$(grep -c 'ignored a malformed request' "$tmp/log")"
+  check "serve: logs its priority"    "ready, pri=$(ps -o pri= -p $$ | tr -d ' ')" "$(grep -o 'ready, pri=.*' "$tmp/log")"
+  kill "$serve_pid"; wait "$serve_pid" 2>/dev/null
+  check "serve: gone -> not accepted" 1 "$(SPAWN_FIFO=$tmp/spawn.fifo rc request_worker 99.11)"
+  check "no serve fifo -> not accepted" 1 "$(SPAWN_FIFO=$tmp/none rc request_worker 99.22)"
+  rm -f "$tmp/spawn.fifo" "$tmp/fake" "$tmp/got" "$tmp/log"
+  rmdir "$tmp"
   [ "$fails" -eq 0 ]
 }
 
@@ -829,9 +920,13 @@ case "${1:-}" in
       log "start: Space was released before arming; not starting"
       exit 0
     fi
-    detach "$token"
+    launch "$token"
     ;;
   # stop はファイル冒頭で処理済み
+  serve)
+    # launchd/com.crgstar.cc-voice-ptt.plist から常駐で起動される
+    exec perl -e "$SERVE_PL" "$SPAWN_FIFO" "$0" "$LOG"
+    ;;
   __worker)
     # 差し替えた後も detach で開いた古いログ (消えたファイル) に stdout / stderr が向いたままにならないよう開き直す
     [ -f "$LOG" ] && [ "$(stat -f %z "$LOG")" -gt 524288 ] && tail -n 500 "$LOG" >"$LOG.$$.tmp" && mv "$LOG.$$.tmp" "$LOG" \
@@ -841,5 +936,5 @@ case "${1:-}" in
     do_start "$2"
     ;;
   --self-test) self_test ;;
-  *) echo "usage: cc-voice-ptt start|stop|--self-test" >&2; exit 2 ;;
+  *) echo "usage: cc-voice-ptt start|stop|serve|--self-test" >&2; exit 2 ;;
 esac

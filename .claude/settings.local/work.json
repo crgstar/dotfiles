@@ -1,6 +1,7 @@
 {
   "advisorModel": "fable",
   "outputStyle": "Explicit",
+  "skillListingBudgetFraction": 0.014,
   "modelSettings": {
     "claude-opus-5-5": {
       "effortLevel": "xhigh"

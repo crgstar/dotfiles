@@ -105,8 +105,8 @@ zstyle ':fzf-tab:complete:(-command-|-parameter-|-brace-parameter-|export|unset|
 
 # cmux のワークスペースに、cwd の git リポジトリ名から決めた色を着ける (repohue)。
 # シェル起動時と、cd でリポジトリを跨いだときに追従する。
-# why: 未クローンのマシンで毎回 source エラーを出さないよう存在ガードする（clone は setup.sh が担う）
-[ -f ~/.local/share/repohue/shell/repohue.zsh ] && source ~/.local/share/repohue/shell/repohue.zsh
+# why: ~/projects/repohue が無いマシンで毎回 source エラーを出さないよう存在ガードする
+[ -f ~/projects/repohue/shell/repohue.zsh ] && source ~/projects/repohue/shell/repohue.zsh
 
 # 環境別の追加設定を読み込む
 [[ -f "$HOME/.zshrc.local" ]] && source "$HOME/.zshrc.local"

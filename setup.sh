@@ -11,7 +11,7 @@ TARGETS=(
   "ghostty:Ghostty config (base + env をマージして ~/.config/ghostty/config へ)"
   "bin:bin/ 配下と reflect-extract を ~/.local/bin へ"
   "git:.gitignore_global を ~ へ"
-  "shell:.zshrc / zshrc.local/<env>.zsh / .bashrc / .bash_profile / bashrc.local/<env>.bash のリンクと、fzf-tab・repohue の clone"
+  "shell:.zshrc / zshrc.local/<env>.zsh / .bashrc / .bash_profile / bashrc.local/<env>.bash のリンク、fzf-tab の clone、repohue の配線"
   "claude-settings:settings.json を base+common+env でマージして ~/.claude/settings.json へ"
   "claude-md:CLAUDE.md を base+env でマージし、FABLE.md と併せてリンク"
   "keybindings:Claude Code の keybindings.json を ~/.claude へ"
@@ -443,23 +443,13 @@ target_shell() {
       || echo "警告: fzf-tab の clone に失敗しました（fzf-tab 補完は無効のまま続行）"
   fi
 
-  # why: .zshrc が repohue のシェルフックを source し、.bashrc が repohue を呼ぶので、
-  #      clone してコマンドを ~/.local/bin へリンクする。置き場所は repohue の README の導入手順と同じ。
-  #      リンクは repohue の install.sh ではなく、ほかの設定と同じ link_file で張る
-  local repohue_dir="$HOME/.local/share/repohue"
-  if [ -d "$repohue_dir/.git" ]; then
-    if git -C "$repohue_dir" pull --ff-only --quiet; then
-      echo "updated: $repohue_dir"
-    else
-      echo "警告: $repohue_dir の更新に失敗しました（既存の clone のまま続行）"
-    fi
+  # why: .zshrc が repohue のシェルフックを source し、.bashrc が repohue を呼ぶ。
+  #      repohue は ~/projects で開発しているリポなので、auq-web と同じくその clone を
+  #      直接使い、別の clone や pull はしない。無いと壊れた symlink になるので、ある時だけ配線する
+  if [ -f "$HOME/projects/repohue/bin/repohue" ]; then
+    link_file "$HOME/projects/repohue/bin/repohue" "$HOME/.local/bin/repohue"
   else
-    mkdir -p "$(dirname "$repohue_dir")"
-    git clone --depth 1 https://github.com/crgstar/repohue.git "$repohue_dir" \
-      || echo "警告: $repohue_dir の clone に失敗しました（ワークスペースの色付けは無効のまま続行）"
-  fi
-  if [ -f "$repohue_dir/bin/repohue" ]; then
-    link_file "$repohue_dir/bin/repohue" "$HOME/.local/bin/repohue"
+    echo "警告: ~/projects/repohue が無いため repohue は未配線（ワークスペースの色付けは無効のまま続行）"
   fi
 }
 

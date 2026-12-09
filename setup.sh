@@ -607,6 +607,8 @@ target_skills() {
             "$HOME/.claude/skills/baton/SKILL.md"
   link_file "$DOTFILES_DIR/.claude/skills-global/read-baton/SKILL.md" \
             "$HOME/.claude/skills/read-baton/SKILL.md"
+  link_file "$DOTFILES_DIR/.claude/skills-global/fork-ws/SKILL.md" \
+            "$HOME/.claude/skills/fork-ws/SKILL.md"
   link_file "$DOTFILES_DIR/.claude/skills-global/add-dir-manager/SKILL.md" \
             "$HOME/.claude/skills/add-dir-manager/SKILL.md"
   link_file "$DOTFILES_DIR/.claude/skills-global/add-dir-manager/scripts/addir.sh" \

@@ -7,6 +7,7 @@ description: >
   モックアップ HTML が登場したら使う。既存コンポーネントの軽微な改修、
   CSS 微調整、コードを直接読んで進められる作業、モックなしの口頭仕様のみの
   依頼は対象外。
+disable-model-invocation: true
 ---
 
 # Implement from Wireframe

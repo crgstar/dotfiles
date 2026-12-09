@@ -4,6 +4,7 @@ description: >
   PRレビューコメントへの対応（修正・コミット・返信）を一気通貫で実行し、指摘を見落とした根本原因の振り返りまでを担うスキル。
   「PRレビュー対応して」「レビューコメントに対応して」「PRのレビュー指摘を直して」「review comments に対応して」等のリクエストで使用。
   対象外: AI レビュアーの指摘を「PR 本文で防げなかったか」の観点で create-pr スキルへ還元する振り返り (beat-copilot の領分)。
+disable-model-invocation: true
 ---
 
 # PR Review Response Workflow

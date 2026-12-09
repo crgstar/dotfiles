@@ -69,6 +69,15 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash $HOME/.claude/hooks/precompact-baton-gate.sh",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "UserPromptExpansion": [
@@ -98,6 +107,26 @@
           {
             "type": "command",
             "command": "bash $HOME/.claude/hooks/skill-listing-check.sh || true",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash $HOME/.claude/hooks/precompact-baton-gate.sh",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash $HOME/.claude/hooks/precompact-baton-gate.sh",
             "timeout": 10
           }
         ]

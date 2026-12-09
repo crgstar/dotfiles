@@ -839,6 +839,8 @@ target_hooks() {
             "$HOME/.claude/hooks/skill-listing-check.sh"
   link_file "$DOTFILES_DIR/.claude/hooks/shadowed-skill-notice.sh" \
             "$HOME/.claude/hooks/shadowed-skill-notice.sh"
+  link_file "$DOTFILES_DIR/.claude/hooks/precompact-baton-gate.sh" \
+            "$HOME/.claude/hooks/precompact-baton-gate.sh"
 }
 
 target_statusline() {

@@ -4,6 +4,7 @@ __pycache__/
 .claude/settings.merged.json
 .claude/CLAUDE.merged.md
 .claude/settings.local.json
+.claude/settings.private.json
 ghostty/config.merged
 cmux/*.cmux-write.lock
 *.tmp

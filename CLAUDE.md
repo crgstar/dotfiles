@@ -24,7 +24,8 @@ setup.sh は環境 (`home`/`work`) を指定すると、以下の設定をそれ
 - `.claude/settings.local.json` — このリポジトリ固有のプロジェクト設定
 - `~/projects/claude-spinner-verbs-japanese/spinner-verbs.json` — dotfiles 外の別リポにある spinner 語彙データ。存在するときだけ `spinnerVerbs` キーのみを抽出して mods の後ろ（mods が無ければ common の後ろ）に挟む（無ければ黙って省略）
 - `~/projects/claude-plugins/`（公開）・`~/projects/claude-plugins-private/`（非公開） — dotfiles 外に置く自作 mod の marketplace。公開範囲を marketplace 単位でしか分けられないので 2 つに分けている。それぞれ存在するときだけ、setup.sh が `$HOME` から組み立てた `extraKnownMarketplaces`（directory ソースは絶対パスを要求し、公開リポにホームのパスを書けないため）と、`marketplace.json` に載る全 plugin を有効にする `enabledPlugins` を common の後ろに挟む
-- setup.sh が jq で `base → common → (mods) → (spinner) → <env>` の順にマージして `.claude/settings.merged.json` に書き出し、`~/.claude/settings.json` にシンボリックリンク
+- `.claude/settings.private.json` — 公開リポに書けない設定（作業リポ固有のスキル名を挙げる `skillOverrides` 等）の置き場。gitignore 済みで、存在するときだけ `<env>` の後ろに挟む
+- setup.sh が jq で `base → common → (mods) → (spinner) → <env> → (private)` の順にマージして `.claude/settings.merged.json` に書き出し、`~/.claude/settings.json` にシンボリックリンク
 - 配列フィールド（permissions.allow 等）はマージ時に結合される（上書きではない）
 - IMPORTANT: `permissions.ask` など「対話セッション専用」の設定は base ではなく **common.json** に置く。base はクラウド routine がクローン先で project 設定として直読みするため、base に ask を置くと routine が `git push` 等で承認待ちに止まる。routine は setup.sh を通らず base だけ読むので、common 経由なら routine は ask 無し（自律実行）・ローカルは ask 維持を両立できる（Claude Code は配列スコープを union するので上位から ask を消せない＝base から除くのが唯一の手段）
   - 例外: routine でも止めたい ask だけは base に置く（`gh api` の `--hostname` / `--input`。詳細は hook-permission.md の「GitHub への書き込みの方針」）

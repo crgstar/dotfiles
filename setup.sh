@@ -473,7 +473,7 @@ target_claude_settings() {
       #      permissions.ask 等は base に置かず common に集約する。routine は setup.sh
       #      を通らず base だけ読むので ask を受け取らず自律実行でき、ローカルは
       #      この common 経由で ask を1箇所定義のまま受け取れる (DRY)。
-      #      マージ順は base → common → env で、配列は順に結合される。
+      #      マージ順は base → common → (mods) → (spinner) → env → (private) で、配列は順に結合される。
       local merge_inputs
       merge_inputs=("$DOTFILES_DIR/.claude/settings.json")
       [ -f "$DOTFILES_DIR/.claude/settings.local/common.json" ] \
@@ -508,6 +508,13 @@ target_claude_settings() {
         spinner_note=" + spinner-verbs.json"
       fi
       merge_inputs+=("$DOTFILES_DIR/.claude/settings.local/$HOST_ENV.json")
+      # why: 公開リポに書けない設定 (作業リポ固有のスキル名を挙げる skillOverrides 等) の
+      #      置き場。git 管理外なので、ある時だけ env の後に差し込む
+      local private_note=""
+      if [ -f "$DOTFILES_DIR/.claude/settings.private.json" ]; then
+        merge_inputs+=("$DOTFILES_DIR/.claude/settings.private.json")
+        private_note=" + settings.private.json"
+      fi
 
       # jqで設定をマージ（配列は自動的に結合）
       jq -s '
@@ -553,7 +560,7 @@ target_claude_settings() {
       link_file "$DOTFILES_DIR/.claude/settings.merged.json" \
                 "$HOME/.claude/settings.json"
 
-      echo "設定をマージしました: settings.json + common.json${mods_note}${spinner_note} + settings.local/$HOST_ENV.json"
+      echo "設定をマージしました: settings.json + common.json${mods_note}${spinner_note} + settings.local/$HOST_ENV.json${private_note}"
     else
       echo "警告: jqがインストールされていません。設定のマージをスキップします。"
       link_file "$DOTFILES_DIR/.claude/settings.json" \

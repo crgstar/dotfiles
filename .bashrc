@@ -73,14 +73,15 @@ command -v zoxide >/dev/null && eval "$(zoxide init bash)"
 bind 'set completion-ignore-case on'   # 大小文字無視
 bind 'set colored-stats on'            # 色付き
 
-# cmux のワークスペースに、cwd の git リポジトリ名から決めた色を着ける。
+# cmux のワークスペースに、cwd の git リポジトリ名から決めた色を着ける (repohue)。
 # シェル起動時と、cd でリポジトリを跨いだときに追従する。
 #
+# why ここに書く: repohue が配るシェルフックは zsh 用だけなので、bash の分は自前で持つ
 # why PROMPT_COMMAND: bash には zsh の chpwd フックが無い。プロンプトごとに呼ぶが、
 #   $PWD が変わっていなければ文字列比較だけで抜けるので git は叩かない
 # why ( ... & ): cmux CLI を 2 回叩くので、前景で待つとプロンプト表示が数十 ms 伸びる。
 #   サブシェル内でバックグラウンド化して、ジョブ完了通知も出さない
-if [[ -n "$CMUX_WORKSPACE_ID" ]] && command -v cmux-workspace-color >/dev/null; then
+if [[ -n "$CMUX_WORKSPACE_ID" ]] && command -v repohue >/dev/null; then
   # why 初期値を空文字にしない: 「非 git ディレクトリで起動した」ケースと区別が
   #   付かず、起動直後の 1 回が走らなくなる。実パスに現れない値を置く
   #   （zsh 版は $'\0' だが、bash の変数は NUL を保持できず空文字になる）
@@ -104,7 +105,7 @@ if [[ -n "$CMUX_WORKSPACE_ID" ]] && command -v cmux-workspace-color >/dev/null; 
     # why 解決結果が前と同じなら何もしない: 非 git ディレクトリ間の移動で毎回 cmux CLI を起動しないため
     [[ "$root" == "$_CMUX_COLOR_ROOT" ]] && return
     _CMUX_COLOR_ROOT="$root"
-    (cmux-workspace-color >/dev/null 2>&1 &)
+    (repohue >/dev/null 2>&1 &)
   }
 
   [[ "$PROMPT_COMMAND" == *_cmux_workspace_color* ]] \

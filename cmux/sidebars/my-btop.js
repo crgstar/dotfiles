@@ -684,8 +684,10 @@ function rowBody(r) {
   ])
     .paddingHorizontal(6).paddingVertical(4)
     .cornerRadius(6)
-    .background(() => (r().selected ? "#7f7f7f1f" : "clear"))
-    .hoverBackground("#7f7f7f26")
+    .background(() => (r().selected ? "#7f7f7f3d" : "clear"))
+    // マウスを乗せている間は background がこの色に置き換わる。選んでいる行まで灰 15% にすると、乗せたときに薄くなる
+    .hoverBackground(() => (r().selected ? "#7f7f7f3d" : "#7f7f7f26"))
+    .borderColor(() => (r().selected ? "#ffffff26" : "clear")).borderWidth(1)
     .frame({ maxWidth: "infinity" })
     .onTap(() => cmux("workspace.select", { workspace_id: r().id }))
     .contextMenu([

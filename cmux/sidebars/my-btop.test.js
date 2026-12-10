@@ -21,7 +21,7 @@ const run = (expr) => vm.runInContext(expr, context);
 const MARK = run("DIVIDER.mark");
 const SETTLED = run("SETTLED.mark");
 const MAX_ROWS = run("MAX_ROWS");
-const { hasMark, withMark, withoutMark, toggledDescription, splitSettled, shelfCounts, shelfVisible, cappedWorkspaces, ctxColor, ctxBaseColor, ctxTens, ctxFilled, rowModel, columnSpans, duty, backfill } = context;
+const { hasMark, withMark, withoutMark, toggledDescription, splitSettled, shelfCounts, shelfVisible, bandColors, cappedWorkspaces, ctxColor, ctxBaseColor, ctxTens, ctxFilled, rowModel, columnSpans, duty, backfill } = context;
 // why 展開し直す: vm の中で作った配列は別 realm の Array なので、deepStrictEqual がプロトタイプ違いで落ちる
 const arr = (a) => [...a];
 
@@ -241,4 +241,14 @@ test("行数の上限: 上限の外にある選択中の行は、最後に数え
   assert.equal(ids.length, MAX_ROWS);
   assert.ok(ids.includes("w" + MAX_ROWS));
   assert.ok(!ids.includes("w" + (MAX_ROWS - 1)));
+});
+
+test("帯の色: 左端の不透明度から右端の不透明度まで等分に変える", () => {
+  const c = arr(bandColors([81, 129, 178], 0.125, 0, 24));
+  assert.equal(c.length, 24);
+  assert.equal(c[0], "#5181b220");
+  assert.equal(c[23], "#5181b200");
+  const alphas = c.map((x) => parseInt(x.slice(7), 16));
+  for (let i = 1; i < alphas.length; i += 1) assert.ok(alphas[i] <= alphas[i - 1]);
+  assert.deepEqual(arr(bandColors([0, 0, 0], 0.5, 0, 1)), ["#00000080"]);
 });

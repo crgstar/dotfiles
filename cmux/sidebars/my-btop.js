@@ -110,6 +110,10 @@ const DIVIDER = { mark: "[my-btop:divider]", height: 2.5, color: "secondary" };
 // cmux 側の並びは動かさない。動かすと、戻したときに元の位置へ入らない
 const SETTLED = { mark: "[my-btop:settled]", dim: 0.55 };
 
+// 棚の見出しの帯。左端は青みの灰で、右端で消える
+// why 細い帯を並べる: 背景に指定できるのは 1 色だけで、グラデーションを指定する手段が無い
+const BAND = { rgb: [81, 129, 178], alpha: 0.25, steps: 24, height: 20, radius: 6 };
+
 // ---------------------------------------------------------------------------
 // 純粋関数 (my-btop.test.js でテストする)
 // 中の数字はこの色をそのまま、輪はこれを薄めて使う
@@ -177,6 +181,16 @@ function shelfCounts(shelf) {
     unread += r.unread;
   }
   return { input, unread };
+}
+
+// 左から右へ並べる帯の色 (#RRGGBBAA)。不透明度を fromAlpha から toAlpha まで等分に変える
+function bandColors(rgb, fromAlpha, toAlpha, steps) {
+  const hex = (n) => Math.round(Math.min(255, Math.max(0, n))).toString(16).padStart(2, "0");
+  const base = "#" + rgb.map(hex).join("");
+  return Array.from({ length: steps }, (_, i) => {
+    const t = steps === 1 ? 0 : i / (steps - 1);
+    return base + hex((fromAlpha + (toAlpha - fromAlpha) * t) * 255);
+  });
 }
 
 function shelfVisible(shelf, open) {
@@ -588,9 +602,7 @@ function toggleMark(model, mark) {
 }
 
 function row(r) {
-  return VStack({ spacing: 0 }, [rowBody(r), dividerLine(r)])
-    .opacity(() => (r().settled && !r().selected ? SETTLED.dim : 1))
-    .frame({ maxWidth: "infinity" });
+  return VStack({ spacing: 0 }, [rowBody(r), dividerLine(r)]).frame({ maxWidth: "infinity" });
 }
 
 // 文字 (hideOnHover) とボタン (showOnHover) は、自身ではなく行へのホバーで入れ替わる。行は、hoverBackground を持つ最寄りの祖先
@@ -604,19 +616,25 @@ function settleButton(r) {
 }
 
 function shelfHeader() {
-  const dim = (text) => Text(text).font(9).monospaced().weight("semibold").color(DIM.color).opacity(DIM.opacity);
-  return HStack({ spacing: 5 }, [
-    dim(() => (shelfOpen() ? "▾" : "▸")),
-    dim("settled"),
-    dim(() => String(snapshot().shelf.length)),
+  // 見出しには DIM.opacity を掛けない。閉じた棚はこの 1 行しか見えないので、注記と同じ薄さだと見落とす
+  const label = (text) => Text(text).font(9).monospaced().weight("semibold").color(DIM.color);
+  const band = HStack({ spacing: 0 }, bandColors(BAND.rgb, BAND.alpha, 0, BAND.steps).map((c) =>
+    Rectangle().fill(c).frame({ maxWidth: "infinity", height: BAND.height })))
+    .cornerRadius(BAND.radius);
+  const content = HStack({ spacing: 5 }, [
+    label(() => (shelfOpen() ? "▾" : "▸")),
+    label("settled"),
+    label(() => String(snapshot().shelf.length)),
     Spacer({ minLength: 0 }),
     Text(() => (shelfInfo().input ? STATE.needs_input.glyph + shelfInfo().input : ""))
       .font(9).monospaced().color(STATE.needs_input.color).fixedSize(),
     Text(() => (shelfInfo().unread ? "●" + shelfInfo().unread : ""))
       .font(9).monospaced().color("blue").fixedSize(),
   ])
-    .paddingHorizontal(8).paddingVertical(4)
-    .cornerRadius(6)
+    .paddingHorizontal(8)
+    .frame({ maxWidth: "infinity", height: BAND.height });
+  return ZStack({ alignment: "leading" }, [band, content])
+    .cornerRadius(BAND.radius)
     .hoverBackground("#7f7f7f26")
     .frame({ maxWidth: "infinity" })
     .onTap(() => setShelfOpen(!shelfOpen()));
@@ -624,9 +642,12 @@ function shelfHeader() {
 
 function rowBody(r) {
   const color = () => STATE[r().state].color;
+  // 棚の行は 2 行目と色の線だけを薄くする。名前と右端の印まで薄くすると読めない
+  const shelved = () => (r().settled && !r().selected ? SETTLED.dim : 1);
   return HStack({ spacing: 6 }, [
     RoundedRectangle({ width: 3, height: 26, cornerRadius: 1.5 })
-      .fill(() => r().tint ?? (r().selected ? "accent" : "clear")),
+      .fill(() => r().tint ?? (r().selected ? "accent" : "clear"))
+      .opacity(shelved),
     VStack({ spacing: 2 }, [
       HStack({ spacing: 5 }, [
         Text(() => r().glyph).font(11).monospaced().color(color)
@@ -644,16 +665,16 @@ function rowBody(r) {
           .onTap(() => { if (r().prURL) openURL(r().prURL); }),
       ]),
       HStack({ spacing: 6 }, [
-        graphLine(() => r().layers, ROW_HEAT),
+        graphLine(() => r().layers, ROW_HEAT).opacity(shelved),
         Spacer({ minLength: 0 }),
         HStack({ spacing: 0 }, [
           Text(() => r().meterOn).font(8).monospaced().color("accent"),
           Text(() => r().meterOff).font(8).monospaced().color("tertiary"),
-        ]),
+        ]).opacity(shelved),
         ZStack({ alignment: "trailing" }, [
           Text(() => r().meterText || r().status).font(9).monospaced()
             .color(() => (r().meterText ? "secondary" : r().state === "needs_input" ? color() : DIM.color))
-            .opacity(() => (r().meterText || r().state === "needs_input" ? 1 : DIM.opacity))
+            .opacity(() => (r().meterText || r().state === "needs_input" ? 1 : DIM.opacity) * shelved())
             .lineLimit(1)
             .hideOnHover(),
           settleButton(r),

@@ -21,7 +21,7 @@ const run = (expr) => vm.runInContext(expr, context);
 const MARK = run("DIVIDER.mark");
 const SETTLED = run("SETTLED.mark");
 const MAX_ROWS = run("MAX_ROWS");
-const { hasMark, withMark, withoutMark, toggledDescription, splitSettled, shelfCounts, shelfVisible, bandColors, cappedWorkspaces, ctxColor, ctxBaseColor, ctxTens, ctxFilled, rowModel, columnSpans, duty, backfill } = context;
+const { hasMark, withMark, withoutMark, toggledDescription, splitSettled, shelfCounts, shelfVisible, bandColors, colorGroups, orBraille, brailleLayers, cappedWorkspaces, ctxColor, ctxBaseColor, ctxTens, ctxFilled, rowModel, columnSpans, duty, backfill } = context;
 // why 展開し直す: vm の中で作った配列は別 realm の Array なので、deepStrictEqual がプロトタイプ違いで落ちる
 const arr = (a) => [...a];
 
@@ -251,4 +251,29 @@ test("帯の色: 左端の不透明度から右端の不透明度まで等分に
   const alphas = c.map((x) => parseInt(x.slice(7), 16));
   for (let i = 1; i < alphas.length; i += 1) assert.ok(alphas[i] <= alphas[i - 1]);
   assert.deepEqual(arr(bandColors([0, 0, 0], 0.5, 0, 1)), ["#00000080"]);
+});
+
+test("グラフの層: 同じ色の層の番号を、最初に出た順で 1 組にまとめる", () => {
+  const groups = arr(colorGroups(["tertiary", "green", "green", "orange", "orange"]));
+  assert.deepEqual(groups.map((g) => ({ color: g.color, indices: arr(g.indices) })), [
+    { color: "tertiary", indices: [0] },
+    { color: "green", indices: [1, 2] },
+    { color: "orange", indices: [3, 4] },
+  ]);
+});
+
+test("グラフの層: まとめた文字列は、各層の点をすべて含む", () => {
+  const layers = arr(brailleLayers([0, 1, 2, 3, 4, 4], 1)[0]);
+  const merged = orBraille(layers);
+  assert.equal(merged.length, layers[0].length);
+  for (let c = 0; c < merged.length; c += 1) {
+    const bits = merged.charCodeAt(c) - 0x2800;
+    const expected = layers.reduce((b, s) => b | (s.charCodeAt(c) - 0x2800), 0);
+    assert.equal(bits, expected);
+  }
+  // 層どうしで点が重ならない (重なると、色の違う点が 1 色で描かれる)
+  for (let c = 0; c < merged.length; c += 1) {
+    const sum = layers.reduce((n, s) => n + (s.charCodeAt(c) - 0x2800), 0);
+    assert.equal(sum, merged.charCodeAt(c) - 0x2800);
+  }
 });

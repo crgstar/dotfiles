@@ -112,7 +112,12 @@ const SETTLED = { mark: "[my-btop:settled]", dim: 0.55 };
 
 // 棚の見出しの帯。左端は青みの灰で、右端で消える
 // why 細い帯を並べる: 背景に指定できるのは 1 色だけで、グラデーションを指定する手段が無い
-const BAND = { rgb: [81, 129, 178], alpha: 0.25, steps: 24, height: 20, radius: 6 };
+const BAND = { rgb: [81, 129, 178], alpha: 0.25, steps: 12, height: 20, radius: 6 };
+
+const ROW_BAND = {
+  selected: bandColors([127, 127, 127], 0.4, 0, BAND.steps),
+  hover: bandColors([127, 127, 127], 0.5, 0, BAND.steps),
+};
 
 // ---------------------------------------------------------------------------
 // 純粋関数 (my-btop.test.js でテストする)
@@ -238,12 +243,28 @@ function brailleLayers(levels, lines) {
   return out;
 }
 
+// 色ごとに層の番号をまとめる。[色, 色, ...] -> [{ color, indices }]
+function colorGroups(colors) {
+  const groups = [];
+  colors.forEach((color, i) => {
+    const group = groups.find((g) => g.color === color);
+    if (group) group.indices.push(i);
+    else groups.push({ color, indices: [i] });
+  });
+  return groups;
+}
+
+// 同じ長さの点字の文字列を、文字ごとに点の和で 1 本にする
+function orBraille(strings) {
+  return Array.from(strings[0], (_, c) =>
+    String.fromCharCode(0x2800 | strings.reduce((bits, s) => bits | (s.charCodeAt(c) - 0x2800), 0))).join("");
+}
+
+// why 同じ色の層を 1 つの文字列にまとめる: 層どうしで点の位置が重ならないので見た目は変わらず、部品が減る
 function graphLine(layers, heat) {
-  return ZStack({ alignment: "leading" }, [
-    Text(() => layers()[0]).font(10).monospaced().color(FLOOR),
-    ...[1, 2, 3, 4].map((k) =>
-      Text(() => layers()[k]).font(10).monospaced().color(heat[k - 1])),
-  ]).fixedSize();
+  return ZStack({ alignment: "leading" }, colorGroups([FLOOR, ...heat]).map((g) =>
+    Text(() => orBraille(g.indices.map((k) => layers()[k]))).font(10).monospaced().color(g.color)))
+    .fixedSize();
 }
 
 // ---------------------------------------------------------------------------
@@ -556,18 +577,18 @@ function chip(label, active, onTap) {
     .onTap(onTap);
 }
 
-// 名前の右に出すコンテキスト使用率。値が無い行では幅 0 で透明にする (条件付きで部品を出し分ける手段が無いため)
+// 名前の右に出すコンテキスト使用率
 function ctxDonut(r) {
   const n = CTX.segments;
   const value = () => r().ctx ?? 0;
+  const segment = (i) => Rectangle({ width: CTX.segmentWidth, height: CTX.thick })
+    .fill(() => (i < ctxFilled(value()) ? ctxColor(value()) : CTX.track));
+  // why 向かい合う 2 本を 1 組 (VStack の上端と下端) にして回す。1 本ずつ回すと部品が倍になり、マウスを乗せたときの再描画が増える
   const layers = [];
-  for (let i = 0; i < n; i += 1) {
+  for (let i = 0; i < n / 2; i += 1) {
     layers.push(
-      VStack({ spacing: 0 }, [
-        Rectangle({ width: CTX.segmentWidth, height: CTX.thick })
-          .fill(() => (i < ctxFilled(value()) ? ctxColor(value()) : CTX.track)),
-        Spacer({ minLength: 0 }),
-      ]).frame({ width: CTX.size, height: CTX.size }).rotation((i * 360) / n)
+      VStack({ spacing: CTX.size - 2 * CTX.thick }, [segment(i), segment(i + n / 2)])
+        .frame({ width: CTX.size, height: CTX.size }).rotation((i * 360) / n)
     );
   }
   layers.push(
@@ -575,13 +596,14 @@ function ctxDonut(r) {
     Text(() => (r().ctx === null ? "" : ctxTens(value())))
       .font(CTX.digitFont).monospaced().weight(CTX.digitWeight).color(() => ctxBaseColor(value()))
   );
+  // why 値が無い行でも部品を作り、幅 0・透明で隠す。ForEach などで値があるときだけ作ると、行が消えても cmux がその部品を片付けず残る (cmux 0.65.2 の SidebarRuntime.js)
   return ZStack({}, layers)
     .frame(() => ({ width: r().ctx === null ? 0 : CTX.size, height: CTX.size }))
     .opacity(() => (r().ctx === null ? 0 : 1))
     .layoutPriority(2);
 }
 
-// 行の下の区切り線。印の無い行では高さ 0 で透明にする
+// why lineBelow が偽の行でも部品を作り、高さ 0・透明で隠す。lineBelow が真のときだけ作ると、行が消えても cmux が部品を片付けず残る (ctxDonut と同じ理由)
 // why 余白を図形ではなく包む VStack に付ける: 図形に padding を付けると描かれなくなる (cmux 0.65.2 で確認)
 function dividerLine(r) {
   return VStack({ spacing: 0 }, [
@@ -615,12 +637,18 @@ function settleButton(r) {
     .onTap(() => toggleMark(r(), SETTLED.mark));
 }
 
+// frame は帯全体ではなく、並べた Rectangle 1 本ずつに掛かる
+function fadeBand(fill, frame) {
+  return HStack({ spacing: 0 }, Array.from({ length: BAND.steps }, (_, i) =>
+    Rectangle().fill(fill(i)).frame({ maxWidth: "infinity", ...frame })))
+    .cornerRadius(BAND.radius);
+}
+
 function shelfHeader() {
   // 見出しには DIM.opacity を掛けない。閉じた棚はこの 1 行しか見えないので、注記と同じ薄さだと見落とす
   const label = (text) => Text(text).font(9).monospaced().weight("semibold").color(DIM.color);
-  const band = HStack({ spacing: 0 }, bandColors(BAND.rgb, BAND.alpha, 0, BAND.steps).map((c) =>
-    Rectangle().fill(c).frame({ maxWidth: "infinity", height: BAND.height })))
-    .cornerRadius(BAND.radius);
+  const colors = bandColors(BAND.rgb, BAND.alpha, 0, BAND.steps);
+  const band = fadeBand((i) => colors[i], { height: BAND.height });
   const content = HStack({ spacing: 5 }, [
     label(() => (shelfOpen() ? "▾" : "▸")),
     label("settled"),
@@ -636,6 +664,8 @@ function shelfHeader() {
   return ZStack({ alignment: "leading" }, [band, content])
     .cornerRadius(BAND.radius)
     .hoverBackground("#7f7f7f26")
+    // 透明でも必要: 無いとマウスの出入りで見出しの部品が作り直される (理由は rowBody の .background と同じ)
+    .background("clear")
     .frame({ maxWidth: "infinity" })
     .onTap(() => setShelfOpen(!shelfOpen()));
 }
@@ -644,7 +674,7 @@ function rowBody(r) {
   const color = () => STATE[r().state].color;
   // 棚の行は 2 行目と色の線だけを薄くする。名前と右端の印まで薄くすると読めない
   const shelved = () => (r().settled && !r().selected ? SETTLED.dim : 1);
-  return HStack({ spacing: 6 }, [
+  const content = HStack({ spacing: 6 }, [
     RoundedRectangle({ width: 3, height: 26, cornerRadius: 1.5 })
       .fill(() => r().tint ?? (r().selected ? "accent" : "clear"))
       .opacity(shelved),
@@ -667,6 +697,7 @@ function rowBody(r) {
       HStack({ spacing: 6 }, [
         graphLine(() => r().layers, ROW_HEAT).opacity(shelved),
         Spacer({ minLength: 0 }),
+        // why 進捗が無い行でも作る: 空の文字でも 2 行目の高さに効き、外すと行が 1 画素ほど縮む
         HStack({ spacing: 0 }, [
           Text(() => r().meterOn).font(8).monospaced().color("accent"),
           Text(() => r().meterOff).font(8).monospaced().color("tertiary"),
@@ -681,13 +712,18 @@ function rowBody(r) {
         ]),
       ]).paddingLeading(15),
     ]).frame({ maxWidth: "infinity" }),
-  ])
-    .paddingHorizontal(6).paddingVertical(4)
+  ]).paddingHorizontal(6).paddingVertical(4);
+  // 選んでいる行は showOnHover を無効にして常に見せ、ほかの行はマウスを乗せている間だけ見せる
+  // why 帯は選択用とホバー用に分けず 1 本にする: 部品が増えるほど、マウスを乗せたときの処理が増える
+  const band = fadeBand((i) => () => (r().selected ? ROW_BAND.selected[i] : ROW_BAND.hover[i]), { maxHeight: "infinity" })
+    .showOnHover(() => !r().selected);
+  return ZStack({ alignment: "leading" }, [band, content])
     .cornerRadius(6)
-    .background(() => (r().selected ? "#7f7f7f3d" : "clear"))
-    // マウスを乗せている間は background がこの色に置き換わる。選んでいる行まで灰 15% にすると、乗せたときに薄くなる
-    .hoverBackground(() => (r().selected ? "#7f7f7f3d" : "#7f7f7f26"))
-    .borderColor(() => (r().selected ? "#ffffff26" : "clear")).borderWidth(1)
+    // hoverBackground を持つ部品が、子孫の showOnHover (帯・settle ボタン) が見る祖先になる。ほかの行も "clear" を渡して外さない。
+    // 灰を敷くのは選んでいる行だけ。ほかの行に敷くと帯の右側 (透明に近い側) まで灰で埋まり、グラデーションに見えなくなる
+    .hoverBackground(() => (r().selected ? "#7f7f7f1a" : "clear"))
+    // why 透明でも背景を付ける: hoverBackground の色はマウスが乗っている間だけ背景になる。.background が無いと出入りで背景の有無が変わり、cmux が行の部品をすべて作り直す (動きが重くなる)
+    .background("clear")
     .frame({ maxWidth: "infinity" })
     .onTap(() => cmux("workspace.select", { workspace_id: r().id }))
     .contextMenu([

@@ -1,7 +1,7 @@
 // my-btop: cmux 同梱テンプレート btop-agents.js を改変した自作サイドバー。
 //
 // Copyright (c) 2024-present Manaflow, Inc.
-// Modified by crgstar, 2026-11-26.
+// Modified by crgstar, 2026-11-26, 2026-12-10.
 //
 // This program is free software: you can redistribute it and/or modify it
 // under the terms of the GNU General Public License as published by the Free
@@ -28,7 +28,12 @@
 //     上部グラフの注記の行に目盛りの数字を出し、行の高さは変えない
 //     ("busy workspaces, peak N" は入りきらないので "peak N" に縮める)
 //   - PR 番号と未読数を折り返さない
+// 2026-12-10 の変更:
+//   - 行を下の棚 (settled) に避ける / 元の位置に戻す。操作は、ホバーで状態の文字の位置に出るボタンと右クリック。
+//     印は区切り線と同じくワークスペースの説明欄に書き、cmux 側の並びは変えない。
+//     棚はリストの下の折りたたみ式で、閉じていても選んでいる行だけは見せる。見出しに入力待ちと未読の数を出す
 //
+
 // 以下は元のテンプレートの説明:
 //
 // btop-agents: agent activity at a glance, btop style. Every workspace gets
@@ -102,6 +107,9 @@ const CTX = {
 // 区切り線。位置はワークスペースの説明欄の 1 行として残す (cmux の保存データに入るので再起動後も残る)
 const DIVIDER = { mark: "[my-btop:divider]", height: 2.5, color: "secondary" };
 
+// cmux 側の並びは動かさない。動かすと、戻したときに元の位置へ入らない
+const SETTLED = { mark: "[my-btop:settled]", dim: 0.55 };
+
 // ---------------------------------------------------------------------------
 // 純粋関数 (my-btop.test.js でテストする)
 // 中の数字はこの色をそのまま、輪はこれを薄めて使う
@@ -131,22 +139,48 @@ function ctxFilled(value) {
   return Math.floor((ctxPercent(value) * CTX.segments) / 100);
 }
 
-function hasDividerMark(description) {
+function hasMark(description, mark) {
   return typeof description === "string"
-    && description.split("\n").some((line) => line.trim() === DIVIDER.mark);
+    && description.split("\n").some((line) => line.trim() === mark);
 }
 
-function withoutDividerMark(description) {
+function withoutMark(description, mark) {
   return (typeof description === "string" ? description : "")
     .split("\n")
-    .filter((line) => line.trim() !== DIVIDER.mark)
+    .filter((line) => line.trim() !== mark)
     .join("\n")
     .replace(/\s+$/, "");
 }
 
-function withDividerMark(description) {
-  const rest = withoutDividerMark(description);
-  return rest ? rest + "\n" + DIVIDER.mark : DIVIDER.mark;
+function withMark(description, mark) {
+  const rest = withoutMark(description, mark);
+  return rest ? rest + "\n" + mark : mark;
+}
+
+// 印を切り替えた後の説明欄。空文字は「説明を消す」
+function toggledDescription(description, mark) {
+  return hasMark(description, mark) ? withoutMark(description, mark) : withMark(description, mark);
+}
+
+function splitSettled(rows) {
+  const main = [];
+  const shelf = [];
+  for (const r of rows) (r.settled ? shelf : main).push(r);
+  return { main, shelf };
+}
+
+function shelfCounts(shelf) {
+  let input = 0;
+  let unread = 0;
+  for (const r of shelf) {
+    if (r.state === "needs_input") input += 1;
+    unread += r.unread;
+  }
+  return { input, unread };
+}
+
+function shelfVisible(shelf, open) {
+  return open ? shelf : shelf.filter((r) => r.selected);
 }
 
 // "agents" in the Calvin S figlet font.
@@ -319,6 +353,7 @@ function rowModel(w, now) {
   const age = since !== null && now > 0 ? fmtAge(now - since) : "";
   const pr = w.pr && num(w.pr.number) !== null ? w.pr : null;
   const running = agents.filter((a) => a.status === "working").length;
+  const settled = hasMark(w.description, SETTLED.mark);
   return {
     id: w.id,
     title: w.title || "untitled",
@@ -338,7 +373,10 @@ function rowModel(w, now) {
     status: progress === null && state !== "none" ? STATE[state].word + " " + age : "",
     ctx,
     description: typeof w.description === "string" ? w.description : "",
-    divider: hasDividerMark(w.description),
+    divider: hasMark(w.description, DIVIDER.mark),
+    settled,
+    // 棚の中では区切り線を描かない (印は残すので、戻すと線も戻る)
+    lineBelow: hasMark(w.description, DIVIDER.mark) && !settled,
     busy: state === "working" || state === "needs_input" || (num(w.unread) || 0) > 0,
   };
 }
@@ -348,20 +386,20 @@ function workspaceIsBusy(w) {
     || list(w.agents).some((a) => a.status === "working" || a.status === "needs_input");
 }
 
+// why 棚の行を後回しにして上限を数える: 棚の行が先に上限を使うと、上のリストに出るはずの行が消える
 function cappedWorkspaces(workspaces, onlyBusy) {
-  const capped = [];
-  let selected = null;
-  for (const w of workspaces) {
-    if (!selected && w.selected) selected = w;
-    if (capped.length < MAX_ROWS && (!onlyBusy || workspaceIsBusy(w) || w.selected)) {
-      capped.push(w);
-    }
+  const admitted = workspaces.filter((w) => !onlyBusy || workspaceIsBusy(w) || w.selected);
+  const kept = [
+    ...admitted.filter((w) => !hasMark(w.description, SETTLED.mark)),
+    ...admitted.filter((w) => hasMark(w.description, SETTLED.mark)),
+  ].slice(0, MAX_ROWS);
+  const selected = workspaces.find((w) => w.selected);
+  if (selected && !kept.includes(selected)) {
+    if (kept.length === MAX_ROWS) kept[MAX_ROWS - 1] = selected;
+    else kept.push(selected);
   }
-  if (selected && !capped.some((w) => w.id === selected.id)) {
-    if (capped.length === MAX_ROWS) capped[MAX_ROWS - 1] = selected;
-    else capped.push(selected);
-  }
-  return capped;
+  const ids = new Set(kept.map((w) => w.id));
+  return workspaces.filter((w) => ids.has(w.id));
 }
 
 const [busyOnly, setBusyOnly] = signal(false);
@@ -385,7 +423,7 @@ const snapshot = computed(() => {
     sample(workspaces, now, selection.liveIds);
     lastSampled = now;
   }
-  const rows = workspaces.map((w) => rowModel(w, now));
+  const { main, shelf } = splitSettled(workspaces.map((w) => rowModel(w, now)));
 
   // Header graph: how many workspaces were busy, per column.
   const bucket = Math.floor(now / BUCKET);
@@ -404,20 +442,26 @@ const snapshot = computed(() => {
       if (a.status === "needs_input") waiting += 1;
     }
   }
+  // 上部のグラフと run / input は棚の行も数える。ALL/BUSY の横の数は上のリストだけ
   return {
     now,
-    rows,
+    main,
+    shelf,
     top: brailleLayers(levels, 2),
     peak: Math.round(peak * 10) / 10,
     working,
     waiting,
-    busyCount: rows.filter((r) => r.busy).length,
+    busyCount: main.filter((r) => r.busy).length,
   };
 });
 
 const shown = computed(() => {
-  return snapshot().rows;
+  return snapshot().main;
 });
+
+const [shelfOpen, setShelfOpen] = signal(false);
+const shelfShown = computed(() => shelfVisible(snapshot().shelf, shelfOpen()));
+const shelfInfo = computed(() => shelfCounts(snapshot().shelf));
 
 // A drop index counts visible rows; map it onto the full workspace order.
 function move(id, index) {
@@ -531,24 +575,51 @@ function dividerLine(r) {
       .fill(DIVIDER.color)
       .frame({ maxWidth: "infinity" }),
   ])
-    .frame(() => ({ maxWidth: "infinity", height: r().divider ? DIVIDER.height : 0 }))
-    .opacity(() => (r().divider ? 1 : 0))
-    .paddingVertical(() => (r().divider ? 5 : 0))
+    .frame(() => ({ maxWidth: "infinity", height: r().lineBelow ? DIVIDER.height : 0 }))
+    .opacity(() => (r().lineBelow ? 1 : 0))
+    .paddingVertical(() => (r().lineBelow ? 5 : 0))
     .paddingHorizontal(6);
 }
 
-function toggleDivider(model) {
-  if (!model.divider) {
-    cmux("workspace.action", { workspace_id: model.id, action: "set_description", description: withDividerMark(model.description) });
-    return;
-  }
-  const rest = withoutDividerMark(model.description);
-  if (rest) cmux("workspace.action", { workspace_id: model.id, action: "set_description", description: rest });
+function toggleMark(model, mark) {
+  const next = toggledDescription(model.description, mark);
+  if (next) cmux("workspace.action", { workspace_id: model.id, action: "set_description", description: next });
   else cmux("workspace.action", { workspace_id: model.id, action: "clear_description" });
 }
 
 function row(r) {
-  return VStack({ spacing: 0 }, [rowBody(r), dividerLine(r)]).frame({ maxWidth: "infinity" });
+  return VStack({ spacing: 0 }, [rowBody(r), dividerLine(r)])
+    .opacity(() => (r().settled && !r().selected ? SETTLED.dim : 1))
+    .frame({ maxWidth: "infinity" });
+}
+
+// 文字 (hideOnHover) とボタン (showOnHover) は、自身ではなく行へのホバーで入れ替わる。行は、hoverBackground を持つ最寄りの祖先
+function settleButton(r) {
+  return Text(() => (r().settled ? "↶ back" : "✓ settle")).font(9).monospaced()
+    .color(DIM.color)
+    .paddingHorizontal(3).cornerRadius(3).hoverBackground("#7f7f7f4a")
+    .help(() => (r().settled ? "元の位置に戻す" : "下の棚に避ける"))
+    .showOnHover()
+    .onTap(() => toggleMark(r(), SETTLED.mark));
+}
+
+function shelfHeader() {
+  const dim = (text) => Text(text).font(9).monospaced().weight("semibold").color(DIM.color).opacity(DIM.opacity);
+  return HStack({ spacing: 5 }, [
+    dim(() => (shelfOpen() ? "▾" : "▸")),
+    dim("settled"),
+    dim(() => String(snapshot().shelf.length)),
+    Spacer({ minLength: 0 }),
+    Text(() => (shelfInfo().input ? STATE.needs_input.glyph + shelfInfo().input : ""))
+      .font(9).monospaced().color(STATE.needs_input.color).fixedSize(),
+    Text(() => (shelfInfo().unread ? "●" + shelfInfo().unread : ""))
+      .font(9).monospaced().color("blue").fixedSize(),
+  ])
+    .paddingHorizontal(8).paddingVertical(4)
+    .cornerRadius(6)
+    .hoverBackground("#7f7f7f26")
+    .frame({ maxWidth: "infinity" })
+    .onTap(() => setShelfOpen(!shelfOpen()));
 }
 
 function rowBody(r) {
@@ -579,10 +650,14 @@ function rowBody(r) {
           Text(() => r().meterOn).font(8).monospaced().color("accent"),
           Text(() => r().meterOff).font(8).monospaced().color("tertiary"),
         ]),
-        Text(() => r().meterText || r().status).font(9).monospaced()
-          .color(() => (r().meterText ? "secondary" : r().state === "needs_input" ? color() : DIM.color))
-          .opacity(() => (r().meterText || r().state === "needs_input" ? 1 : DIM.opacity))
-          .lineLimit(1),
+        ZStack({ alignment: "trailing" }, [
+          Text(() => r().meterText || r().status).font(9).monospaced()
+            .color(() => (r().meterText ? "secondary" : r().state === "needs_input" ? color() : DIM.color))
+            .opacity(() => (r().meterText || r().state === "needs_input" ? 1 : DIM.opacity))
+            .lineLimit(1)
+            .hideOnHover(),
+          settleButton(r),
+        ]),
       ]).paddingLeading(15),
     ]).frame({ maxWidth: "infinity" }),
   ])
@@ -598,7 +673,9 @@ function rowBody(r) {
       }),
       Button("Mark Read", () => cmux("workspace.action", { workspace_id: r().id, action: "mark_read" })),
       Divider(),
-      Button(() => (r().divider ? "区切り線を消す" : "この下に区切り線を引く"), () => toggleDivider(r())),
+      Button(() => (r().divider ? "区切り線を消す" : "この下に区切り線を引く"), () => toggleMark(r(), DIVIDER.mark)),
+      Divider(),
+      Button(() => (r().settled ? "元の位置に戻す (unsettle)" : "下の棚に避ける (settle)"), () => toggleMark(r(), SETTLED.mark)),
     ]);
 }
 
@@ -609,13 +686,19 @@ sidebar(() =>
       chip("ALL", () => !busyOnly(), () => setBusyOnly(false)),
       chip("BUSY", busyOnly, () => setBusyOnly(true)),
       Spacer({ minLength: 0 }),
-      Text(() => snapshot().busyCount + "/" + snapshot().rows.length + " busy")
+      Text(() => snapshot().busyCount + "/" + snapshot().main.length + " busy")
         .font(9).monospaced().color(DIM.color).opacity(DIM.opacity),
     ]).paddingHorizontal(8),
     Divider(),
-    Reorderable({ items: shown, key: (r) => r.id, onMove: move, spacing: 1 }, row),
-    Text(() => (shown().length ? "" : busyOnly() ? "all quiet" : "no workspaces"))
-      .font(10).monospaced().color(DIM.color).opacity(DIM.opacity).paddingHorizontal(8),
+    // why 間隔 0 の入れ子にする: 外側の間隔 6 だと、空のときの文言の行を挟んで棚の見出しがリストから離れる
+    VStack({ spacing: 0 }, [
+      Reorderable({ items: shown, key: (r) => r.id, onMove: move, spacing: 1 }, row),
+      Text(() => (shown().length ? ""
+        : busyOnly() ? "all quiet" : snapshot().shelf.length ? "all settled" : "no workspaces"))
+        .font(10).monospaced().color(DIM.color).opacity(DIM.opacity).paddingHorizontal(8),
+      shelfHeader(),
+      VStack({ spacing: 1 }, [ForEach({ items: shelfShown, key: (r) => r.id }, row)]),
+    ]),
     Spacer(),
   ]).paddingHorizontal(4),
   { surface: "glass" }

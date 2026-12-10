@@ -19,7 +19,9 @@ vm.runInContext(fs.readFileSync(path.join(__dirname, "my-btop.js"), "utf8"), con
 const run = (expr) => vm.runInContext(expr, context);
 
 const MARK = run("DIVIDER.mark");
-const { hasDividerMark, withDividerMark, withoutDividerMark, ctxColor, ctxBaseColor, ctxTens, ctxFilled, rowModel, columnSpans, duty, backfill } = context;
+const SETTLED = run("SETTLED.mark");
+const MAX_ROWS = run("MAX_ROWS");
+const { hasMark, withMark, withoutMark, toggledDescription, splitSettled, shelfCounts, shelfVisible, cappedWorkspaces, ctxColor, ctxBaseColor, ctxTens, ctxFilled, rowModel, columnSpans, duty, backfill } = context;
 // why 展開し直す: vm の中で作った配列は別 realm の Array なので、deepStrictEqual がプロトタイプ違いで落ちる
 const arr = (a) => [...a];
 
@@ -96,30 +98,40 @@ test("ドーナツの数字: 10 の位だけを出し、100% は 9 で止める"
   assert.equal(ctxTens(1), "9");
 });
 
-test("区切り線の印: 説明欄のどこかの行が印そのものなら有り", () => {
-  assert.equal(hasDividerMark(undefined), false);
-  assert.equal(hasDividerMark(""), false);
-  assert.equal(hasDividerMark("メモ"), false);
-  assert.equal(hasDividerMark("メモ " + MARK), false);
-  assert.equal(hasDividerMark(MARK), true);
-  assert.equal(hasDividerMark("メモ\n" + MARK), true);
-  assert.equal(hasDividerMark("  " + MARK + "  "), true);
+test("説明欄の印: どこかの行が印そのものなら有り", () => {
+  assert.equal(hasMark(undefined, MARK), false);
+  assert.equal(hasMark("", MARK), false);
+  assert.equal(hasMark("メモ", MARK), false);
+  assert.equal(hasMark("メモ " + MARK, MARK), false);
+  assert.equal(hasMark(MARK, MARK), true);
+  assert.equal(hasMark("メモ\n" + MARK, MARK), true);
+  assert.equal(hasMark("  " + MARK + "  ", MARK), true);
+  assert.equal(hasMark(MARK, SETTLED), false);
 });
 
-test("区切り線を引く: 既存の説明を残して末尾の行に印を足し、二重には足さない", () => {
-  assert.equal(withDividerMark(undefined), MARK);
-  assert.equal(withDividerMark(""), MARK);
-  assert.equal(withDividerMark("メモ"), "メモ\n" + MARK);
-  assert.equal(withDividerMark("メモ\n\n"), "メモ\n" + MARK);
-  assert.equal(withDividerMark("メモ\n" + MARK), "メモ\n" + MARK);
+test("印を足す: 既存の説明を残して末尾の行に印を足し、二重には足さない", () => {
+  assert.equal(withMark(undefined, MARK), MARK);
+  assert.equal(withMark("", MARK), MARK);
+  assert.equal(withMark("メモ", MARK), "メモ\n" + MARK);
+  assert.equal(withMark("メモ\n\n", MARK), "メモ\n" + MARK);
+  assert.equal(withMark("メモ\n" + MARK, MARK), "メモ\n" + MARK);
 });
 
-test("区切り線を消す: 印の行だけを取り除き、ほかの説明は残す", () => {
-  assert.equal(withoutDividerMark(undefined), "");
-  assert.equal(withoutDividerMark(MARK), "");
-  assert.equal(withoutDividerMark("メモ\n" + MARK), "メモ");
-  assert.equal(withoutDividerMark("上\n" + MARK + "\n下"), "上\n下");
-  assert.equal(withoutDividerMark(withDividerMark("メモ")), "メモ");
+test("印を消す: その印の行だけを取り除き、ほかの説明は残す", () => {
+  assert.equal(withoutMark(undefined, MARK), "");
+  assert.equal(withoutMark(MARK, MARK), "");
+  assert.equal(withoutMark("メモ\n" + MARK, MARK), "メモ");
+  assert.equal(withoutMark("上\n" + MARK + "\n下", MARK), "上\n下");
+  assert.equal(withoutMark(withMark("メモ", MARK), MARK), "メモ");
+});
+
+test("印の切り替え: 区切り線と棚の印は互いに消し合わない。最後の印を消すと空 (説明を消す)", () => {
+  const both = toggledDescription("メモ\n" + MARK, SETTLED);
+  assert.equal(both, "メモ\n" + MARK + "\n" + SETTLED);
+  assert.equal(toggledDescription(both, MARK), "メモ\n" + SETTLED);
+  assert.equal(toggledDescription(both, SETTLED), "メモ\n" + MARK);
+  assert.equal(toggledDescription(SETTLED, SETTLED), "");
+  assert.equal(toggledDescription(undefined, SETTLED), SETTLED);
 });
 
 test("使用率の色: 70% から黄、90% から赤", () => {
@@ -171,4 +183,62 @@ test("説明欄の印から区切り線の有無を決める", () => {
   assert.equal(rowModel({ ...base, description: "メモ\n" + MARK }, 1000).divider, true);
   assert.equal(rowModel({ ...base, description: "メモ" }, 1000).divider, false);
   assert.equal(rowModel(base, 1000).description, "");
+});
+
+test("棚の印のある行は settled。区切り線は棚の中では描かない", () => {
+  const both = { ...base, description: MARK + "\n" + SETTLED };
+  const m = rowModel(both, 1000);
+  assert.equal(m.settled, true);
+  assert.equal(m.divider, true);
+  assert.equal(m.lineBelow, false);
+  const plain = rowModel({ ...base, description: MARK }, 1000);
+  assert.equal(plain.settled, false);
+  assert.equal(plain.lineBelow, true);
+});
+
+const r = (id, o = {}) => ({ id, settled: false, selected: false, state: "idle", unread: 0, ...o });
+
+test("上のリストと棚に分ける: どちらも元の並びのまま", () => {
+  const { main, shelf } = splitSettled([r("a"), r("b", { settled: true }), r("c"), r("d", { settled: true })]);
+  assert.deepEqual(arr(main).map((x) => x.id), ["a", "c"]);
+  assert.deepEqual(arr(shelf).map((x) => x.id), ["b", "d"]);
+});
+
+test("棚の見出しの数: 入力待ちの行の数と、未読の合計", () => {
+  const c = shelfCounts([
+    r("a", { state: "needs_input", unread: 1 }),
+    r("b", { state: "needs_input" }),
+    r("c", { unread: 2 }),
+    r("d", { state: "working" }),
+  ]);
+  assert.equal(c.input, 2);
+  assert.equal(c.unread, 3);
+  assert.deepEqual({ ...shelfCounts([]) }, { input: 0, unread: 0 });
+});
+
+test("棚の中で見せる行: 開いていれば全部、閉じていれば選んでいる行だけ", () => {
+  const shelf = [r("a"), r("b", { selected: true }), r("c")];
+  assert.deepEqual(arr(shelfVisible(shelf, true)).map((x) => x.id), ["a", "b", "c"]);
+  assert.deepEqual(arr(shelfVisible(shelf, false)).map((x) => x.id), ["b"]);
+  assert.deepEqual(arr(shelfVisible([r("a")], false)), []);
+});
+
+test("行数の上限: 棚の行は後回しにして数え、上のリストの行を押し出さない。並びは元のまま", () => {
+  const ws = Array.from({ length: MAX_ROWS + 2 }, (_, i) => ({
+    id: "w" + i,
+    description: i < 3 ? SETTLED : "",
+  }));
+  const ids = arr(cappedWorkspaces(ws, false)).map((w) => w.id);
+  assert.equal(ids.length, MAX_ROWS);
+  assert.deepEqual(ids.slice(0, 1), ["w0"]);
+  assert.ok(ids.includes("w" + (MAX_ROWS + 1)));
+  assert.ok(!ids.includes("w2"));
+});
+
+test("行数の上限: 上限の外にある選択中の行は、最後に数えた行と入れ替えて残す", () => {
+  const ws = Array.from({ length: MAX_ROWS + 1 }, (_, i) => ({ id: "w" + i, selected: i === MAX_ROWS }));
+  const ids = arr(cappedWorkspaces(ws, false)).map((w) => w.id);
+  assert.equal(ids.length, MAX_ROWS);
+  assert.ok(ids.includes("w" + MAX_ROWS));
+  assert.ok(!ids.includes("w" + (MAX_ROWS - 1)));
 });

@@ -622,6 +622,8 @@ target_skills() {
             "$HOME/.claude/output-styles/explicit.md"
   link_file "$DOTFILES_DIR/.claude/skills-global/baton/SKILL.md" \
             "$HOME/.claude/skills/baton/SKILL.md"
+  link_file "$DOTFILES_DIR/.claude/skills-global/baton-writing/SKILL.md" \
+            "$HOME/.claude/skills/baton-writing/SKILL.md"
   link_file "$DOTFILES_DIR/.claude/skills-global/read-baton/SKILL.md" \
             "$HOME/.claude/skills/read-baton/SKILL.md"
   link_file "$DOTFILES_DIR/.claude/skills-global/fork-ws/SKILL.md" \

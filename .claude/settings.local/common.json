@@ -131,6 +131,18 @@
           }
         ]
       }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash $HOME/.claude/hooks/precompact-baton-gate.sh",
+            "timeout": 10
+          }
+        ]
+      }
     ]
   },
   "model": "opus",

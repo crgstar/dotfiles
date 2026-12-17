@@ -35,4 +35,4 @@ printf '%s\t%s\n' '$yomi' '$word' >> "$F"
 awk -F'\t' '{print NF": "$(0)}' "$F" | tail -n 3
 ```
 
-4. 反映は `pkill -x Meltype` のあと、ユーザに入力ソースを選び直してもらう (Claude からは切り替えられない)
+4. 反映は `pkill -x Meltype` のあと、`swift .claude/skills/meltype-update/scripts/input-sources.swift reselect` (ABC に切り替えてから Meltype に戻す) で選び直す。exit 0 以外なら、ユーザに入力ソースを選び直してもらう

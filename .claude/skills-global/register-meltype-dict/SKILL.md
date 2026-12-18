@@ -24,7 +24,7 @@ F="$HOME/Library/Application Support/Meltype/userdict.txt"
 grep -n "^$yomi	" "$F" 2>/dev/null && { echo "既存の読みあり"; exit 1; }
 pkill -x Meltype
 printf '%s\t%s\n' '$yomi' '$word' >> "$F"
-tail -n 1 "$F" | awk -F'\t' '{print NF": "$0} NF!=2{exit 1}'
+tail -n 1 "$F" | awk -F'\t' '{printf "%d: ", NF; print} NF!=2{exit 1}'
 ```
 
 手順 2 で上書きと決まったら、同じ読みの行を消してから追記する。追加と決まったら、上の grep の行を飛ばして追記する。
@@ -34,7 +34,7 @@ F="$HOME/Library/Application Support/Meltype/userdict.txt"
 pkill -x Meltype
 grep -v "^$yomi	" "$F" > "$F.tmp"; mv "$F.tmp" "$F"
 printf '%s\t%s\n' '$yomi' '$word' >> "$F"
-tail -n 1 "$F" | awk -F'\t' '{print NF": "$0} NF!=2{exit 1}'
+tail -n 1 "$F" | awk -F'\t' '{printf "%d: ", NF; print} NF!=2{exit 1}'
 ```
 
 4. 反映は `swift ~/dotfiles/.claude/skills/meltype-update/scripts/input-sources.swift reselect` (ABC に切り替えてから Meltype に戻す) で選び直す。exit 0 以外なら、ユーザに入力ソースを選び直してもらう

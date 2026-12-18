@@ -530,7 +530,7 @@ GitHub への書き込みは、手段 (`gh api` の REST / GraphQL・`gh pr`・`
   署名と認めるのは、空行を除いた最後の 3 行の中にあるものだけ (`GHP_SIG_TAIL`)。途中に署名の文字列を含むファイル
   (セッションのログなど) を、署名付きの本文として確認なしで出さないため。3 行あれば「Generated with の行 + 空行 + Co-Authored-By の行」も通る
 - 署名があれば allow。ただしレビューは下書き (PENDING) への書き込みだけ allow で、公開 (submit・`event` 付きの作成) と
-  下書きを経ないインラインコメント・返信は ask
+  下書きを経ないインラインコメント・返信は ask。Copilot のコメントへの返信だけは、下書きを経なくても allow
 - PR の作成は下書き (`--draft` / `draft: true`) だけ allow。下書きでない PR と `--draft=false` は ask
   (`--draft --draft=false` も ask。pflag は後に書いた値を使う)。本文をブラウザで人が書く `--web` は、本文が無くても deny にせず ask
 - 本文を送らない書き込みのうち、人に直接関係あるもの (人・チームへのレビュー依頼とその取り消し、担当者の変更、
@@ -572,6 +572,14 @@ GitHub への書き込みは、手段 (`gh api` の REST / GraphQL・`gh pr`・`
 - 下書きのレビューへの書き込み (`addPullRequestReviewThread` / `addPullRequestReviewThreadReply`) は、宛先のレビューが PENDING で
   自分のものかを GitHub に問い合わせる (10 秒で打ち切り)。問い合わせられなければ ask。`pr-comment-signature.sh` は deny しか
   返さないので問い合わせない (`GHP_NO_REMOTE=1`)
+- 下書きを経ない返信 (REST の `pulls/<n>/comments/<id>/replies`・`pullRequestReviewId` の無い `addPullRequestReviewThreadReply`・
+  MCP の `add_reply_to_pull_request_comment`) は、返信先の書き手を GitHub に問い合わせ (10 秒で打ち切り)、Copilot なら allow、
+  Copilot でないか問い合わせられなければ ask。REST はコメント ID が先頭のコメント (`in_reply_to_id` が無い) であることも見て、
+  GraphQL はスレッドの先頭のコメントを見る。問い合わせるのは、署名などほかの検査で allow の見込みが残ったときだけ
+  - Copilot は型 `Bot` と ID `175728472` で見分ける (`GHP_COPILOT_REVIEWER`)。ログイン名は REST が `Copilot`、GraphQL が
+    `copilot-pull-request-reviewer` と API で違うが、REST の `user.id` と GraphQL の Bot の `databaseId` は同じ値になる (2026-12 実測)
+  - `{owner}` / `{repo}` のエンドポイントは、gh がカレントディレクトリの git リモートから埋めるので、hook 入力の `cwd` で問い合わせる。
+    MCP の `owner` / `repo` は埋めないので、`{owner}` なら ask
 - MCP は `tool_input` を jq で読み、方針の対象になるツールだけ判定する (`merge_pull_request` 等は判定しない)
 
 base と静的ルール:
@@ -592,6 +600,7 @@ base と静的ルール:
 - 本文ファイルの場所は制限しない。末尾に署名があるファイルなら、どこにあっても確認なしで GitHub へ出る。
   署名は行の中の部分一致で見るので、最後の 3 行のどれかに署名の文字列を含むファイル (JSONL のログなど) も署名付きと読む
 - 変数・alias・スクリプトの中の gh は拾えない (gh api の節の限界と同じ)
+- 下書きを経ない返信は、返信先のスレッドの先頭のコメントしか見ない。Copilot が始めたスレッドなら、途中で人が加わっていても確認なしで出る
 
 self-test: `bash .claude/hooks/gh-write-policy.sh --self-test` (ライブラリの判定と hook の入口) /
 `bash .claude/hooks/pr-comment-signature.sh --self-test`。gh api の入口は segment-allow.sh の self-test が見る。

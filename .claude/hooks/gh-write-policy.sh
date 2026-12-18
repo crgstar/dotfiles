@@ -96,6 +96,8 @@ run_self_test() {
     '    comment { id }' '  }' '}' > "$q_reply"
   printf '%s\n' 'mutation { addComment(input: {subjectId: "I_1", body: "書いた本文"}) { clientMutationId } }' > "$q_bad"
   printf '%s\n' 'query { viewer { login } }' > "$q_read"
+  # 返信先の問い合わせは、既定で人のコメントと答える (self-test から GitHub に問い合わせない)
+  GHP_REPLY_AUTHOR_STUB='User 1'
   # review-comment スキルの例と同じ形
   printf '%s\n' 'mutation($reviewId: ID!, $body: String!, $path: String!, $line: Int!, $prId: ID!) {' \
     '  addPullRequestReviewThread(input: {' \
@@ -167,6 +169,28 @@ run_self_test() {
   _api ask    '下書きを経ないインラインコメント'       'gh api repos/o/r/pulls/1/comments -F body=@signed.md'
   _api ask    '下書きを経ない返信'                     'gh api repos/o/r/pulls/1/comments/9/replies -F body=@signed.md'
   _api deny   '下書きを経ない返信でも署名なしは deny'  'gh api repos/o/r/pulls/1/comments/9/replies -F body=@unsigned.md'
+
+  # --- REST: Copilot のコメントへの返信
+  GHP_REPLY_AUTHOR_STUB='Bot 175728472'
+  _api allow  'Copilot への返信'                       'gh api repos/o/r/pulls/1/comments/9/replies -F body=@signed.md'
+  _api allow  'Copilot への返信 (respond-to-pr-review の形)'  'gh api repos/{owner}/{repo}/pulls/1/comments/9/replies -F body=@signed.md --jq .id'
+  _api deny   'Copilot への返信でも署名なしは deny'    'gh api repos/o/r/pulls/1/comments/9/replies -F body=@unsigned.md'
+  _api ask    'Copilot への返信でも知らないフィールド'  'gh api repos/o/r/pulls/1/comments/9/replies -F body=@signed.md -f x=1'
+  _api ask    'Copilot への返信でも前置き付き'         'GH_REPO=a/b gh api repos/o/r/pulls/1/comments/9/replies -F body=@signed.md'
+  _api ask    'Copilot への返信でもメソッドの表記揺れ'  'gh api -X post repos/o/r/pulls/1/comments/9/replies -F body=@signed.md'
+  _api redirect 'Copilot への返信で本文を読めない'      'gh api repos/o/r/pulls/1/comments/9/replies -F body=@nope.md'
+  _api ask    '返信でないインラインコメントは Copilot でも ask'  'gh api repos/o/r/pulls/1/comments -F body=@signed.md'
+  GHP_REPLY_AUTHOR_STUB='User 175728472'
+  _api ask    'ID だけ Copilot と同じ人'               'gh api repos/o/r/pulls/1/comments/9/replies -F body=@signed.md'
+  GHP_REPLY_AUTHOR_STUB='reply'
+  _api ask    '宛先が先頭のコメントでない'             'gh api repos/o/r/pulls/1/comments/9/replies -F body=@signed.md'
+  GHP_REPLY_AUTHOR_STUB='error'
+  _api ask    '返信先を問い合わせられない'             'gh api repos/o/r/pulls/1/comments/9/replies -F body=@signed.md'
+  unset GHP_REPLY_AUTHOR_STUB
+  GHP_NO_REMOTE=1
+  _api ask    '問い合わせない設定 (GHP_NO_REMOTE) では通さない'  'gh api repos/o/r/pulls/1/comments/9/replies -F body=@signed.md'
+  unset GHP_NO_REMOTE
+  GHP_REPLY_AUTHOR_STUB='User 1'
   _api deny   'ask のフィールドがあっても署名なしは deny'  'gh api repos/o/r/issues/1/comments -F body=@unsigned.md -f event=COMMENT'
 
   # --- REST: レビュー
@@ -258,7 +282,13 @@ run_self_test() {
   _api ask    '宛先のレビューが公開済み'      "gh api graphql -F query=@reply.graphql -f rid=PRR_1 -f tid=PRRT_1 -F body=@signed.md"
   GHP_REVIEW_STATE_STUB='error'
   _api ask    '宛先を問い合わせられない'      "gh api graphql -F query=@reply.graphql -f rid=PRR_1 -f tid=PRRT_1 -F body=@signed.md"
+  GHP_REPLY_AUTHOR_STUB='Bot 175728472'
+  _api ask    '宛先のレビューが公開済みなら Copilot のスレッドでも ask'  "gh api graphql -F query=@reply.graphql -f rid=PRR_1 -f tid=PRRT_1 -F body=@signed.md"
   unset GHP_REVIEW_STATE_STUB
+  _api allow  'pullRequestReviewId が無い Copilot のスレッドへの返信'  "gh api graphql -f query='mutation(\$b:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:\"PRRT_1\",body:\$b}){comment{id}}}' -F b=@signed.md"
+  _api deny   'Copilot のスレッドへの返信でも署名なしは deny'          "gh api graphql -f query='mutation(\$b:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:\"PRRT_1\",body:\$b}){comment{id}}}' -F b=@unsigned.md"
+  _api ask    'スレッドをファイルから読む返信'                         "gh api graphql -f query='mutation(\$t:ID!,\$b:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:\$t,body:\$b}){comment{id}}}' -F t=@tid.txt -F b=@signed.md"
+  GHP_REPLY_AUTHOR_STUB='User 1'
   _api ask    'pullRequestReviewId が無い返信'  "gh api graphql -f query='mutation(\$b:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:\"PRRT_1\",body:\$b}){comment{id}}}' -F b=@signed.md"
   _api redirect '本文を文書に書いた mutation'    'gh api graphql -F query=@bad.graphql'
   _api allow  '参照クエリ'                       'gh api graphql -F query=@read.graphql'
@@ -362,6 +392,14 @@ run_self_test() {
   _mcp allow  '下書きへの指摘 (署名あり)' add_comment_to_pending_review '{"owner":"o","repo":"r","pullNumber":1,"path":"a","subjectType":"LINE","body":"x Generated with [Claude Code](u)"}'
   _mcp deny   '下書きへの指摘 (署名なし)' add_comment_to_pending_review '{"owner":"o","repo":"r","pullNumber":1,"path":"a","subjectType":"LINE","body":"x"}'
   _mcp ask    '下書きを経ない返信'   add_reply_to_pull_request_comment '{"owner":"o","repo":"r","commentId":1,"pullNumber":1,"body":"x Generated with [Claude Code](u)"}'
+  _mcp allow  '返信のリアクションだけ'  add_reply_to_pull_request_comment '{"owner":"o","repo":"r","commentId":1,"reaction":"+1"}'
+  GHP_REPLY_AUTHOR_STUB='Bot 175728472'
+  _mcp allow  'Copilot への返信'     add_reply_to_pull_request_comment '{"owner":"o","repo":"r","commentId":1,"pullNumber":1,"body":"x Generated with [Claude Code](u)"}'
+  _mcp deny   'Copilot への返信 (署名なし)'  add_reply_to_pull_request_comment '{"owner":"o","repo":"r","commentId":1,"pullNumber":1,"body":"x"}'
+  _mcp ask    'Copilot への返信でも owner が読めない'  add_reply_to_pull_request_comment '{"owner":"o/x","repo":"r","commentId":1,"pullNumber":1,"body":"x Generated with [Claude Code](u)"}'
+  _mcp ask    'Copilot への返信でも commentId が数でない'  add_reply_to_pull_request_comment '{"owner":"o","repo":"r","commentId":"1 2","pullNumber":1,"body":"x Generated with [Claude Code](u)"}'
+  _mcp ask    'MCP の {owner} は埋めない'  add_reply_to_pull_request_comment '{"owner":"{owner}","repo":"{repo}","commentId":1,"pullNumber":1,"body":"x Generated with [Claude Code](u)"}'
+  GHP_REPLY_AUTHOR_STUB='User 1'
   _mcp allow  '下書きの PR の作成'   create_pull_request '{"owner":"o","repo":"r","title":"t","head":"h","base":"b","draft":true,"body":"Generated with [Claude Code](u)"}'
   _mcp ask    '下書きでない PR'      create_pull_request '{"owner":"o","repo":"r","title":"t","head":"h","base":"b","body":"Generated with [Claude Code](u)"}'
   _mcp ask    'レビュー依頼つき'     create_pull_request '{"owner":"o","repo":"r","title":"t","head":"h","base":"b","draft":true,"reviewers":["a"],"body":"Generated with [Claude Code](u)"}'

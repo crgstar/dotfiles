@@ -4,7 +4,7 @@
 # 方針:
 #   - 本文を送る書き込みは、Claude Code の署名が無ければ deny
 #   - 署名があれば基本 allow。ただしレビューは下書き (PENDING) だけ allow で、公開 (submit) と
-#     下書きを経ないインラインコメント・返信は ask
+#     下書きを経ないインラインコメント・返信は ask。Copilot のコメントへの返信だけは、下書きを経なくても allow
 #   - 本文を送らない書き込みは、人に直接関係あるもの (人へのレビュー依頼・担当者・下書きの PR の
 #     公開) だけ ask。下書きでない PR の作成も ask
 #   - hook が何をする呼び出しか読み分けられない書き込みは ask
@@ -360,7 +360,7 @@ _ghp_api_deny_unsigned_body() {
 # (書き込みとして分類する対象ではない。呼び出し側の読み取りの判定と、その理由文に任せる)。
 # リポの下でないエンドポイント (user/... や URL) は、本文を送るときだけ署名を見る
 _ghp_api_rest() {
-  local c="$1" m="$GHP_METHOD" p r mr allow_msg
+  local c="$1" m="$GHP_METHOD" p r mr allow_msg owner repo cid
   case "$m" in
     POST|PATCH|PUT|DELETE) ;;
     *) return 0 ;;
@@ -372,7 +372,7 @@ _ghp_api_rest() {
     return 0
   fi
   if [[ "$p" =~ ^repos/([A-Za-z0-9_.-]+|\{owner\})/([A-Za-z0-9_.-]+|\{repo\})/(.+)$ ]]; then
-    r="${BASH_REMATCH[3]}"
+    owner="${BASH_REMATCH[1]}"; repo="${BASH_REMATCH[2]}"; r="${BASH_REMATCH[3]}"
   else
     if _ghp_api_unlisted_body "$c" "リポの下でないエンドポイントへの書き込みです: $m $p" "$p"; then
       _ghp_acc_finish '' "$GHP_REDIRECT_API"
@@ -393,9 +393,14 @@ _ghp_api_rest() {
        || [[ "$mr" =~ ^DELETE\ pulls/[0-9]+/reviews/[0-9]+$ ]] \
        || [[ "$mr" =~ ^DELETE\ issues/[0-9]+/labels(/[^/]+)?$ ]]; then
     _ghp_api_fields '' '' '' '' "$c"; allow_msg="本文の無い削除と判定: $mr"
-  elif [[ "$mr" =~ ^POST\ pulls/[0-9]+/comments(/[0-9]+/replies)?$ ]]; then
+  elif [[ "$mr" =~ ^POST\ pulls/[0-9]+/comments/([0-9]+)/replies$ ]]; then
+    cid="${BASH_REMATCH[1]}"
+    _ghp_api_fields 'body' 'body' 'body' '' "$c"
+    _ghp_acc_reply_target rest "$cid" "$owner" "$repo" "$c"
+    allow_msg="Copilot のコメントへの署名付きの返信と判定: $mr"
+  elif [[ "$mr" =~ ^POST\ pulls/[0-9]+/comments$ ]]; then
     # 公開する前に確認する書き込みでも、署名の無い本文は deny (_ghp_acc_finish は署名なしを ask より先に見る)
-    _ghp_acc_ask '下書きのレビューを経ずにインラインコメント・返信を公開する書き込みなので確認します (確認なしで出すなら、下書きのレビューに入れてください)'
+    _ghp_acc_ask '下書きのレビューを経ずにインラインコメントを公開する書き込みなので確認します (確認なしで出すなら、下書きのレビューに入れてください)'
     _ghp_api_fields 'body' 'body' 'body' '' "$c"
   elif [[ "$mr" =~ ^POST\ pulls/[0-9]+/reviews$ ]]; then
     _ghp_api_fields 'body commit_id comments[][path] comments[][body] comments[][line] comments[][side] comments[][start_line] comments[][start_side] comments[][position]' \
@@ -562,6 +567,66 @@ _ghp_review_pending() {
   return 2
 }
 
+# Copilot のコードレビューのコメントの書き手を「型 ID」で書いたもの。ログイン名は REST が Copilot、
+# GraphQL が copilot-pull-request-reviewer と API で違うが、REST の user.id と GraphQL の Bot の databaseId は同じ値になる
+GHP_COPILOT_REVIEWER='Bot 175728472'
+
+# 純粋判定: 返信先の問い合わせの結果から、0: Copilot、1: Copilot でない、2: 読めない。
+# 結果は「型 ID」(Bot 175728472 / User 1)。REST で宛先が先頭のコメントでなければ reply
+_ghp_reply_author_kind() {
+  case "$1" in
+    "$GHP_COPILOT_REVIEWER") return 0 ;;
+    reply|[A-Z]*' '*) return 1 ;;
+  esac
+  return 2
+}
+
+# 返信先が Copilot のコメントかを GitHub に問い合わせる (10 秒で打ち切り)。0: Copilot、1: Copilot でない、2: 問い合わせに失敗。
+# $1: rest (REST のコメント ID。先頭のコメントであることも確かめる) か thread (GraphQL のスレッドの node ID。先頭のコメントの書き手を見る)
+# $2: ID、$3 / $4: owner / repo (rest だけ)、$5: cwd ($3 / $4 が {owner} / {repo} なら、gh がそこの git リモートから埋める)
+# self-test は GHP_REPLY_AUTHOR_STUB で問い合わせの結果を差し替える。GHP_NO_REMOTE=1 なら問い合わせずに 2 を返す
+_ghp_reply_to_copilot() {
+  local kind="$1" id="$2" owner="${3:-}" repo="${4:-}" c="${5:-}" dir=. out
+  case "$kind" in
+    rest)
+      [[ "$id" =~ ^[0-9]+$ ]] || return 2
+      [[ "$owner" =~ ^([A-Za-z0-9_.-]+|\{owner\})$ && "$repo" =~ ^([A-Za-z0-9_.-]+|\{repo\})$ ]] || return 2
+      if [[ "$owner$repo" == *'{'* ]]; then dir="$c"; fi
+      [ -n "$dir" ] && [ -d "$dir" ] || return 2
+      ;;
+    thread) [[ "$id" =~ ^[A-Za-z0-9_=-]+$ ]] || return 2 ;;
+    *) return 2 ;;
+  esac
+  if [ -n "${GHP_REPLY_AUTHOR_STUB+x}" ]; then
+    out="$GHP_REPLY_AUTHOR_STUB"
+  elif [ "${GHP_NO_REMOTE:-0}" = 1 ]; then
+    return 2
+  elif [ "$kind" = rest ]; then
+    out="$(cd "$dir" && perl -e 'alarm shift; exec @ARGV' 10 gh api "repos/$owner/$repo/pulls/comments/$id" \
+      --jq 'if .in_reply_to_id == null then "\(.user.type) \(.user.id)" else "reply" end' 2>/dev/null)" || return 2
+  else
+    out="$(perl -e 'alarm shift; exec @ARGV' 10 gh api graphql \
+      -f query='query($id:ID!){node(id:$id){... on PullRequestReviewThread{comments(first:1){nodes{author{__typename ... on Bot{databaseId}}}}}}}' \
+      -f id="$id" --jq '.data.node.comments.nodes[0].author | "\(.__typename) \(.databaseId)"' 2>/dev/null)" || return 2
+  fi
+  _ghp_reply_author_kind "$out"
+}
+
+# 下書きを経ずに公開する返信の宛先を確かめ、Copilot のコメントへの返信でなければ ask を積む。
+# 署名なし・ask・読めない本文が既に積まれていれば、どのみち allow にならないので問い合わせない。
+# 引数は _ghp_reply_to_copilot と同じ
+_ghp_acc_reply_target() {
+  local rc=0
+  _ghp_acc_clean || return 0
+  _ghp_reply_to_copilot "$@" || rc=$?
+  case "$rc" in
+    0) ;;
+    1) _ghp_acc_ask '返信先が Copilot のコメントではなく、下書きのレビューを経ずに返信を公開する書き込みなので確認します (確認なしで出すなら、下書きのレビューに入れてください)' ;;
+    *) _ghp_acc_ask '返信先が Copilot のコメントかどうかを GitHub に問い合わせられなかったので確認します' ;;
+  esac
+  return 0
+}
+
 # mutation ごとの白名簿。GHP_R_ALLOWED (許すキー) / GHP_R_REQ_BODY (本文が必須) / GHP_R_PEOPLE
 # (人に関係するキー) / GHP_R_KIND (pending: 下書きの宛先を確かめる、create_pr: draft を見る) を置く。
 # 知らない名前なら 1
@@ -610,7 +675,7 @@ _ghp_gql_file_vars_check() {
 }
 
 _ghp_api_graphql() {
-  local c="$1" i j k v qv='' qkind=text f doc has_body=0 input_var=0 rid='' draft='' qcount=0 seen=' ' body_vars=' ' dups=' '
+  local c="$1" i j k v qv='' qkind=text f doc has_body=0 input_var=0 rid='' has_rid=0 tid='' draft='' qcount=0 seen=' ' body_vars=' ' dups=' '
   # フィールドは query と変数だけ。変数は素の名前に限る (gh の key[]=v / key[sub]=v で作る配列・
   # オブジェクトの変数は、中に本文を入れられても hook が読まないため)
   for ((i=0; i<${#GHP_FK[@]}; i++)); do
@@ -704,7 +769,11 @@ _ghp_api_graphql() {
         fi
         ;;
       pullRequestReviewId)
+        has_rid=1
         if _ghp_gql_value "$v" && [ "$GHP_GQL_VAL_KIND" = text ]; then rid="$GHP_GQL_VAL"; fi
+        ;;
+      pullRequestReviewThreadId)
+        if _ghp_gql_value "$v" && [ "$GHP_GQL_VAL_KIND" = text ]; then tid="$GHP_GQL_VAL"; fi
         ;;
       draft) draft="$v" ;;
     esac
@@ -717,7 +786,14 @@ _ghp_api_graphql() {
     _ghp_acc_ask '下書きでない PR の作成なので確認します (draft: true が無い)'
   fi
   if [ "$GHP_R_KIND" = pending ] && _ghp_acc_clean; then
-    if [ -z "$rid" ]; then
+    if [ "$GHP_GQL_OP" = addPullRequestReviewThreadReply ] && [ "$has_rid" = 0 ]; then
+      # 下書きを経ずに公開する返信。スレッドの先頭が Copilot のコメントなら確認なしで通す
+      if [ -n "$tid" ]; then
+        _ghp_acc_reply_target thread "$tid"
+      else
+        _ghp_acc_ask 'スレッド (pullRequestReviewThreadId) を読めないので、返信先が Copilot のコメントか確かめられません'
+      fi
+    elif [ -z "$rid" ]; then
       _ghp_acc_ask '宛先のレビュー (pullRequestReviewId) が無いので、下書きに入るか確かめられません'
     else
       local rc=0
@@ -1042,7 +1118,7 @@ _ghp_mcp_body() {
 
 # GitHub MCP のツール呼び出しを判定する。$1: ツール名 (mcp__github__ を除いた部分)、$2: tool_input の JSON
 ghp_mcp_decide() {
-  local tool="$1" in="$2" out method event draft reviewers assignees us=$'\x1f'
+  local tool="$1" in="$2" out method event draft reviewers assignees owner repo cid us=$'\x1f'
   GHP_DECISION=none; GHP_REASON=''
   case "$tool" in
     add_issue_comment|update_issue_comment|add_comment_to_pending_review|add_reply_to_pull_request_comment|\
@@ -1064,11 +1140,21 @@ ghp_mcp_decide() {
   GHP_MCP_BODY="$(jq -r '.body // "" | tostring' <<<"$in" 2>/dev/null || true)"
   _ghp_acc_reset
   case "$tool" in
-    add_issue_comment|add_reply_to_pull_request_comment)
+    add_issue_comment)
       if [ "$GHP_MCP_HAS_BODY" = 0 ]; then _ghp_set allow 'リアクションだけと判定'; return 0; fi
       _ghp_mcp_body
-      [ "$tool" = add_issue_comment ] || _ghp_acc_ask '下書きのレビューを経ずに返信を公開するので確認します'
       _ghp_acc_finish 'コメントの投稿と判定 (署名あり)' ''
+      ;;
+    add_reply_to_pull_request_comment)
+      if [ "$GHP_MCP_HAS_BODY" = 0 ]; then _ghp_set allow 'リアクションだけと判定'; return 0; fi
+      _ghp_mcp_body
+      if ! out="$(jq -r '[(.owner // "" | tostring), (.repo // "" | tostring), (.commentId // "" | tostring)] | join("\u001f")' <<<"$in" 2>/dev/null)"; then
+        out=''
+      fi
+      IFS="$us" read -r owner repo cid <<<"$out" || true
+      # MCP の owner / repo は gh のプレースホルダとして埋めないので、cwd は渡さない ({owner} なら問い合わせに失敗する)
+      _ghp_acc_reply_target rest "$cid" "$owner" "$repo" ''
+      _ghp_acc_finish 'Copilot のコメントへの返信と判定 (署名あり)' ''
       ;;
     update_issue_comment)
       _ghp_mcp_body required

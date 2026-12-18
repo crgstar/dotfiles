@@ -650,6 +650,8 @@ target_skills() {
             "$HOME/.claude/skills/explain/assets/template-boxed.html"
   link_file "$DOTFILES_DIR/.claude/skills-global/shared-tech-docs/SKILL.md" \
             "$HOME/.claude/skills/shared-tech-docs/SKILL.md"
+  link_file "$DOTFILES_DIR/.claude/skills-global/commit-message/SKILL.md" \
+            "$HOME/.claude/skills/commit-message/SKILL.md"
   # why: 手元 Mac の保守系は本来 dotfiles 専用だが、辞書登録はどのリポで作業中でも
   #      手で呼びたい。disable-model-invocation で自動発火しないので全リポに配っても誤発火しない。
   link_file "$DOTFILES_DIR/.claude/skills-global/register-meltype-dict/SKILL.md" \

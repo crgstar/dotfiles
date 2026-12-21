@@ -671,9 +671,9 @@ target_skills() {
   link_file "$DOTFILES_DIR/.claude/skills-global/tidy-memory/SKILL.md" \
             "$HOME/.claude/skills/tidy-memory/SKILL.md"
 
-  # why: sentinel (多角レビュー) は入口スキル comment-scrutiny / implementation-review /
-  #      test-design-guide に fan-out し、それらと sentinel 自身が
-  #      shared/review-severity.md を共通参照する。スキル単体では完結しないので
+  # why: sentinel (多角レビュー) は入口スキル implementation-review / test-design-guide に
+  #      fan-out し、それらが shared/review-severity.md を共通参照する。
+  #      comment-scrutiny は凍結中 (settings の skillOverrides で off)。スキル単体では完結しないので
   #      依存スキルと共有定義をまとめて配線する。evals は skill-creator 用の dev 資産。
   link_file "$DOTFILES_DIR/.claude/skills-global/sentinel/SKILL.md" \
             "$HOME/.claude/skills/sentinel/SKILL.md"

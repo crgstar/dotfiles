@@ -21,6 +21,7 @@
 - Bash ツールの `description` は日本語で書くこと。権限確認ダイアログにそのまま表示され、ユーザはそこでコマンドの意図を読むため
 - mirugit が使える環境で、別のファイルを手本にしてコードを書いたら、書き終えた直後に、手本を mirugit の比較（Compare）の左に出す相手として足すこと（`compare-hint.ts add`。使い方は annotate スキルの「比べる相手の候補」）
 - mirugit の注釈（アノテーション）や返信の本文を書くとき・書き直すときは、毎回先に `shared-tech-docs` スキルを起動し、その基準を通してから書き出すこと
+- コードにコメントを足したり書き換えたりしたら（サブエージェントに書かせた場合も）、ユーザに見せる前に、まだ見せていない分を `pstack:comment-sicko` サブエージェントに精査させること。comment-sicko はコメントを直接消すので、渡す前に対象ファイルを scratchpad に複製しておき、終わったら複製と比べて誤った削除だけ戻し、`MUST KILL` の指摘は報告に添える。スキルの手順で comment-sicko を回すなら（sentinel・respond-to-pr-review 等）、別には回さない
 
 Fable 系モデル (claude-fable-5 / claude-fable-5-1 等) をメインモデルとして使うセッションでのみ、以下を適用する。それ以外のモデル (Sonnet / Opus / Haiku 等) では無視する。
 @FABLE.md

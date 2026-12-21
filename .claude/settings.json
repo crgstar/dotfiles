@@ -328,5 +328,8 @@
   "theme": "dark-ansi",
   "verbose": false,
   "skipAutoPermissionPrompt": true,
-  "voiceEnabled": true
+  "voiceEnabled": true,
+  "skillOverrides": {
+    "comment-scrutiny": "off"
+  }
 }

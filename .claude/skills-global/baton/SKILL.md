@@ -20,7 +20,7 @@ disable-model-invocation: true
 
 ```bash
 cmux ping >/dev/null 2>&1 || { echo "cmux に接続できない。宛先を立てられないので中止" >&2; exit 1; }
-out=$(CMUX_QUIET=1 cmux new-workspace --name '<name>' --cwd '<cwd>' --env 'BATON_NAME=<name>' --command 'claude -n "$BATON_NAME"' --focus false 2>&1) || {
+out=$(CMUX_QUIET=1 cmux new-workspace --cwd '<cwd>' --env 'BATON_NAME=<name>' --command 'claude -n "$BATON_NAME"' --focus false 2>&1) || {
   echo "ワークスペースを立てられないので中止: $out" >&2; exit 1
 }
 echo "$out" | grep -oE 'workspace:[0-9]+' || { echo "ref が読めないので中止: $out" >&2; exit 1; }

@@ -20,7 +20,7 @@ prompt=$(cat <<'FORK_WS_PROMPT'
 <prompt>
 FORK_WS_PROMPT
 )
-out=$(CMUX_QUIET=1 cmux new-workspace --name '<name>' --cwd "$cwd" \
+out=$(CMUX_QUIET=1 cmux new-workspace --cwd "$cwd" \
   --env "FORK_SRC=$CLAUDE_CODE_SESSION_ID" --env 'FORK_NAME=<name>' --env "FORK_PROMPT=$prompt" \
   --command 'claude --resume "$FORK_SRC" --fork-session -n "$FORK_NAME" ${FORK_PROMPT:+"$FORK_PROMPT"}' \
   --focus false 2>&1) || { echo "ワークスペースを立てられないので中止: $out" >&2; exit 1; }

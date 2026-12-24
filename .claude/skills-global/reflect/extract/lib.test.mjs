@@ -25,6 +25,7 @@ import {
   buildDigest,
   renderAnnotationsSection,
   renderThin,
+  buildScene,
   MAX_RADIUS,
 } from "./lib.mjs";
 
@@ -476,4 +477,53 @@ test("renderThin: queue-operation の remove/dequeue は本文を出さず見出
   const out = renderThin(e, { toolUseMap: new Map(), toolResultIndex: new Map(), isTarget: false, line: 5 });
   assert.equal(out.length, 1);
   assert.ok(!out[0].includes("should not print"));
+});
+
+
+const human = (uuid, text) => ({ type: "user", uuid, origin: { kind: "human" }, message: { content: text } });
+const said = (uuid, id, block) => ({ type: "assistant", uuid, cwd: "/w", message: { id, content: [block] } });
+const text = (t) => ({ type: "text", text: t });
+
+test("buildScene: 失敗した応答の先頭で、前と後に分ける", () => {
+  const events = [
+    human("u1", "調べて"),
+    said("a1", "m1", { type: "tool_use", id: "t1", name: "Read", input: { file_path: "/w/x" } }),
+    { type: "user", uuid: "r1", message: { content: [{ type: "tool_result", tool_use_id: "t1", content: "中身" }] } },
+    said("a2", "m2", text("失敗した応答の前半")),
+    said("a3", "m2", text("失敗した応答の後半")),
+    human("u2", "違う"),
+  ];
+  const { before: scene, after, response } = buildScene(events, 4);
+  assert.equal(response, "a2");
+  assert.equal(after, "[アシスタント]\n失敗した応答の前半\n\n[アシスタント]\n失敗した応答の後半\n\n[ユーザー]\n違う");
+  assert.match(scene, /## 作業の場所\n\/w/);
+  assert.match(scene, /\[ユーザー\]\n調べて/);
+  assert.match(scene, /\[ツール呼び出し Read\]/);
+  assert.match(scene, /\[ツール結果 Read\]\n中身/);
+  assert.doesNotMatch(scene, /失敗した応答|違う/);
+});
+
+test("buildScene: 直近の圧縮より前は含めず、割り込みの発話は含める", () => {
+  const events = [
+    human("u1", "古い依頼"),
+    { type: "user", uuid: "s1", isCompactSummary: true, message: { content: "要約" } },
+    { type: "attachment", attachment: { type: "queued_command", prompt: "割り込み", origin: { kind: "human" } } },
+    said("a1", "m1", text("応答")),
+  ];
+  const { before: scene } = buildScene(events, 3);
+  assert.doesNotMatch(scene, /古い依頼/);
+  assert.match(scene, /要約[\s\S]*\[ユーザー\]\n割り込み/);
+});
+
+test("buildScene: 上限を超えたら古い方から落とす", () => {
+  const events = [human("u1", "a".repeat(50)), human("u2", "最後の依頼"), said("a1", "m1", text("応答"))];
+  const { before: scene } = buildScene(events, 2, { maxChars: 40 });
+  assert.match(scene, /省略）\n\n\[ユーザー\]\n最後の依頼/);
+  assert.doesNotMatch(scene, /aaa/);
+});
+
+test("buildScene: 応答でない位置・発話の無い会話・長すぎる最後の発話はエラー", () => {
+  assert.equal(buildScene([human("u1", "x")], 0).error, "not-assistant");
+  assert.equal(buildScene([said("a1", "m1", text("x"))], 0).error, "no-user-message");
+  assert.equal(buildScene([human("u1", "x".repeat(99)), said("a1", "m1", text("y"))], 1, { maxChars: 40 }).error, "too-long");
 });

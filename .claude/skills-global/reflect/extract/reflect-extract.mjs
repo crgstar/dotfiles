@@ -19,6 +19,7 @@ import {
   sliceContext,
   sliceTail,
   renderThin,
+  buildScene,
   shortUuid,
   DEFAULT_RADIUS,
   DEFAULT_TOP_TURNS,
@@ -241,13 +242,27 @@ function runContext(argv) {
   }
 }
 
+function runScene(argv) {
+  const flags = parseFlags(argv, { "--uuid": "string" });
+  const jsonlPath = flags._?.[0];
+  if (!jsonlPath || !flags["--uuid"]) die("usage: reflect-extract scene <jsonl> --uuid <失敗した応答の uuid>");
+  if (!existsSync(jsonlPath)) die(`file not found: ${jsonlPath}`);
+  const { events } = parseJsonl(readFileSync(jsonlPath, "utf8"));
+  const resolved = resolveUuidPrefix(events, flags["--uuid"]);
+  if (resolved.error) die(`--uuid: ${resolved.error} for prefix "${flags["--uuid"]}"`);
+  const scene = buildScene(events, events.indexOf(resolved.event));
+  if (scene.error) die(`scene: ${scene.error}`);
+  process.stdout.write(JSON.stringify(scene) + "\n");
+}
+
 // ---- entry ----
 
 function main() {
   const [, , sub, ...rest] = process.argv;
   if (sub === "digest") return runDigest(rest);
   if (sub === "context") return runContext(rest);
-  die("usage: reflect-extract <digest|context> ...");
+  if (sub === "scene") return runScene(rest);
+  die("usage: reflect-extract <digest|context|scene> ...");
 }
 
 main();

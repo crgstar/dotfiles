@@ -911,3 +911,98 @@ export function renderThin(event, ctx) {
 
   return out; // hook_success など、その他は無視
 }
+
+export const SCENE_MAX_CHARS = 40000;
+export const AFTER_MAX_CHARS = 20000;
+const SCENE_TOOL_INPUT_CHARS = 400;
+const SCENE_TOOL_RESULT_CHARS = 1500;
+
+function clip(text, max) {
+  const s = String(text ?? "").trim();
+  return s.length <= max ? s : `${s.slice(0, max)}\n…（以下 ${s.length - max} 字を省略）`;
+}
+
+function sceneEntries(event, toolUseMap, hasOrigin) {
+  if (event.isSidechain) return [];
+  if (event.type === "attachment" && event.attachment?.type === "queued_command") {
+    const { prompt, origin } = event.attachment;
+    const label = origin?.kind === "human" ? "ユーザー" : "通知";
+    const text = textOfContent(prompt).trim();
+    return text ? [{ kind: label, text: label === "ユーザー" ? text : clip(text, SCENE_TOOL_RESULT_CHARS) }] : [];
+  }
+  const content = event.message?.content;
+  if (event.type === "user") {
+    const results = toolResultBlocks(content);
+    if (results.length > 0) {
+      return results.map((b) => ({
+        kind: `ツール結果 ${toolUseMap.get(b.tool_use_id)?.name ?? ""}`.trim(),
+        text: clip(tool_resultText(b), SCENE_TOOL_RESULT_CHARS),
+      }));
+    }
+    if (event.isCompactSummary) return [{ kind: "ここより前の要約", text: textOfContent(content).trim() }];
+    const cls = classifyUserEvent(event, hasOrigin);
+    if (cls === "human" || cls === "human-inferred") return [{ kind: "ユーザー", text: textOfContent(content).trim() }];
+    if (cls === "task-notification") return [{ kind: "通知", text: clip(textOfContent(content), SCENE_TOOL_RESULT_CHARS) }];
+    return [];
+  }
+  if (event.type === "assistant" && Array.isArray(content)) {
+    return content.flatMap((b) => {
+      if (b?.type === "text" && b.text?.trim()) return [{ kind: "アシスタント", text: b.text.trim() }];
+      if (b?.type === "tool_use") {
+        return [{ kind: `ツール呼び出し ${b.name}`, text: clip(JSON.stringify(b.input ?? {}), SCENE_TOOL_INPUT_CHARS) }];
+      }
+      return [];
+    });
+  }
+  return [];
+}
+
+export function buildScene(events, failedIdx, { maxChars = SCENE_MAX_CHARS, maxAfterChars = AFTER_MAX_CHARS } = {}) {
+  const failed = events[failedIdx];
+  if (failed?.type !== "assistant") return { error: "not-assistant" };
+  // 1 つの応答は、考え・本文・ツール呼び出しごとに別イベントで記録される。途中で切らず応答の先頭まで戻る
+  const messageId = failed.message?.id;
+  let end = failedIdx;
+  if (messageId) {
+    const first = events.findIndex((e) => e.type === "assistant" && e.message?.id === messageId);
+    if (first !== -1) end = Math.min(first, failedIdx);
+  }
+
+  let start = 0;
+  for (let i = end - 1; i >= 0; i--) {
+    if (events[i].isCompactSummary) {
+      start = i;
+      break;
+    }
+  }
+
+  const toolUseMap = buildToolUseMap(events);
+  const hasOrigin = sessionHasOrigin(events);
+  const entries = events.slice(start, end).flatMap((e) => sceneEntries(e, toolUseMap, hasOrigin));
+  if (!entries.some((e) => e.kind === "ユーザー" || e.kind === "ここより前の要約")) return { error: "no-user-message" };
+
+  const rendered = entries.map((e) => `[${e.kind}]\n${e.text}`);
+  const kept = [];
+  let size = 0;
+  for (let i = rendered.length - 1; i >= 0; i--) {
+    if (size + rendered[i].length > maxChars) {
+      if (kept.length === 0) return { error: "too-long" };
+      kept.unshift("（これより前のやり取りは省略）");
+      break;
+    }
+    kept.unshift(rendered[i]);
+    size += rendered[i].length;
+  }
+  const cwd = failed.cwd ?? events.find((e) => e.cwd)?.cwd ?? "(不明)";
+  const after = events
+    .slice(end)
+    .flatMap((e) => sceneEntries(e, toolUseMap, hasOrigin))
+    .filter((e) => e.kind === "ユーザー" || e.kind === "アシスタント")
+    .map((e) => `[${e.kind}]\n${e.text}`)
+    .join("\n\n");
+  return {
+    response: events[end].uuid,
+    before: `## 作業の場所\n${cwd}\n\n## これまでのやり取り\n${kept.join("\n\n")}`,
+    after: clip(after, maxAfterChars),
+  };
+}

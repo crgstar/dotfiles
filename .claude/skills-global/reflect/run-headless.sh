@@ -21,6 +21,8 @@
 #                       (default: 300)
 #   REFLECT_REGENERATE_TIMEOUT 再提案 (regenerate) 1 件あたりの上限秒
 #                       (default: REFLECT_TIMEOUT と同じ)
+#   REFLECT_LEDGER_DIR 失敗の台帳 (default: ~/dotfiles/.local/reflect-ledger)
+#   REFLECT_REVISE_WEEKLY 台帳から案を作る回数の週の上限 (default: 3)
 #   REFLECT_CWD        ヘッドレス claude の起動 cwd (必須。target リポジトリを
 #                       read-only additionalDirectories 越しに直接読ませるための
 #                       専用プロジェクトのパスを指定する。未設定なら
@@ -30,6 +32,8 @@
 # pending の status: regenerate だけを拾って作り直す (設計書 決定13a)。
 # lock が取れない場合は stderr にメッセージを出して exit 75 (EX_TEMPFAIL) で
 # 終了する (呼び出し元が「実行中」を判別できるようにするため)。
+#
+# --revise-only モード: 台帳にたまった失敗から案を作る処理だけを行う。
 
 set -u
 
@@ -43,11 +47,11 @@ LOG="$STATE_DIR/run.log"
 USAGE="$STATE_DIR/usage.jsonl"
 INBOX="${REFLECT_INBOX:-$HOME/dotfiles/.local/reflect-inbox.md}"
 CLAUDE_BIN="${REFLECT_CLAUDE_BIN:-$HOME/.local/bin/claude}"
-MODEL="${REFLECT_MODEL:-sonnet}"
 TIMEOUT_SEC="${REFLECT_TIMEOUT:-3600}"
 MIN_GROWTH="${REFLECT_MIN_GROWTH:-50}"
 SANITIZE_TIMEOUT_SEC="${REFLECT_SANITIZE_TIMEOUT:-300}"
 REGEN_TIMEOUT_SEC="${REFLECT_REGENERATE_TIMEOUT:-$TIMEOUT_SEC}"
+REVISE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/revise/revise.py"
 # why 専用 cwd かつ必須: ヘッドレス claude の cwd を dotfiles にすると additionalDirectories
 # を広げない限り target リポジトリ本体を読めない。read-only な additionalDirectories
 # (target を含む階層, ~/dotfiles) だけを持つ専用プロジェクトを cwd にすることで、通常の
@@ -62,10 +66,12 @@ if [ -z "${REFLECT_CWD:-}" ] && [ -f "$HOME/.config/reflect/env.local" ]; then
   . "$HOME/.config/reflect/env.local"
 fi
 : "${REFLECT_CWD:?REFLECT_CWD を設定してください (read-only additionalDirectories で target を読める専用プロジェクトのパス。~/.config/reflect/env.local に export を書いても可)}"
+# env.local を読んだ後に決める。先に決めると、手動実行だけ既定のモデルになる
+MODEL="${REFLECT_MODEL:-sonnet}"
 # why 単一定義: extract_block と split_blocks (memory/proposal 共通) の状態機械は
 # 同じタグ集合を見ないと「片方だけが開始マーカーを認識する」ずれが起き、引用と
 # 実ブロックの判定が関数間で食い違う。タグ追加時はここだけ変える
-REFLECT_TAGS='SUMMARY|MEMORY|PROPOSAL'
+REFLECT_TAGS='SUMMARY|MEMORY|PROPOSAL|FAILURE'
 # why 2 回で打ち切り: 同じ transcript で毎晩失敗し続けると token を無限に燃やす。
 # 2 回失敗した entry は hold に落として人間判断に回す
 MAX_ATTEMPTS=2
@@ -197,24 +203,102 @@ split_proposal_blocks() { # $1=outdir stdin=claude 出力。REFLECT-PROPOSAL を
   split_blocks PROPOSAL prop "$1"
 }
 
-project_segment_for_cwd() { # $1=cwd(絶対パス)。~/.claude/projects/ 配下のプロジェクト
-  # ディレクトリ名は cwd の "/" と "." をどちらも "-" に置き換えたもの
-  # (実際の ~/.claude/projects/ 配下のディレクトリ名で確認済み。"/" だけ置換すると
-  # cwd に "." を含むプロジェクト (~/.claude/projects/ 配下自体を cwd にするケース等)
-  # で誤って不一致判定になり、正当な書き込みまで hold に落ちてしまう)。
-  # why 限定的な検証: Claude Code の公式ドキュメントにこのエンコード規則の記載は
-  # 見つからず、手元の実ディレクトリ名からの逆算で確認した範囲 ("/" "." のみ) に
-  # 留まる。スペースや非ASCII文字を含む cwd での実際のエンコードは未検証。
-  # 一致しない場合は memory_path_ok が cross-project 不一致として fail-safe に
-  # hold へ落とす (書き込み自体は防げるが、正当な書き込みが誤って止まりうる)。
-  # memory_path_ok の cross-project チェックで「この transcript が書いていい
-  # プロジェクト名」を求めるために使う(純粋関数)
-  printf '%s' "$1" | tr './' '--'
+split_failure_blocks() { # $1=outdir stdin=claude 出力。REFLECT-FAILURE を 1 件 1 ファイル (fail-N) に分割
+  split_blocks FAILURE fail "$1"
+}
+
+revise() {
+  python3 -B "$REVISE" "$@"
+}
+
+process_failure_block() { # $1=blockfile $2=sid $3=n $4=transcript。台帳に記録し、結果行を stdout に 1 行 (成否は戻り値)
+  local blockfile="$1" sid="$2" n="$3" transcript="$4" line
+  if [ "${REFLECT_DRY_RUN:-}" = "1" ]; then
+    echo "台帳: 記録をスキップ (dry-run)"
+    return 0
+  fi
+  if line=$(revise record --transcript "$transcript" --session "$sid" <"$blockfile"); then
+    echo "$line"
+    return 0
+  fi
+  cp "$blockfile" "$HOLD/$sid-failure-$n.txt"
+  log "$sid: 失敗ブロック $n を記録できない (${line:-出力なし})"
+  echo "${line:-台帳 失敗}: hold/$sid-failure-$n.txt"
+  return 1
+}
+
+save_revised() { # $1=revise.py の出力ディレクトリ $2=supersedes(省略可)。案を並べた提案を pending に保存し、結果行を stdout に出す。
+  # 戻り値は 1 件以上保存できて失敗が無ければ 0
+  local dir="$1" supersedes="${2:-}" f principle saved=0 failed=0
+  for f in "$dir"/prop-*; do
+    case "$f" in *.principle) continue ;; esac
+    [ -f "$f" ] || continue
+    principle=$(cat "$f.principle")
+    if process_proposal_block "$f" "$principle" "${f##*/prop-}" "" "$supersedes" "$principle"; then
+      saved=$((saved + 1))
+    else
+      failed=1
+    fi
+  done
+  [ "$saved" -gt 0 ] && [ "$failed" -eq 0 ]
+}
+
+run_revise_cycle() {
+  local dir results saved rc=1
+  [ "${REFLECT_DRY_RUN:-}" = "1" ] && return 1
+  dir=$(mktemp -d "${TMPDIR:-/tmp/}reflect-revise-XXXXXX")
+  results=$(revise cycle --out "$dir") || log "revise cycle が失敗 (exit=$?)"
+  if saved=$(save_revised "$dir"); then rc=0; fi
+  results="$results${results:+${saved:+
+}}$saved"
+  rm -rf "$dir"
+  [ -z "$results" ] || printf '%s\n' "$results" | inbox_append "$(date '+%Y-%m-%d') 書き換え案"
+  return "$rc"
+}
+
+set_status() { # $1=提案ファイル $2=新しい status。frontmatter の status 行だけを書き換える (原子的)
+  local file="$1" tmp
+  tmp=$(mktemp "$(dirname "$file")/.reflect-status-XXXXXX") || return 1
+  if awk -v st="$2" '!done && /^status: / { print "status: " st; done = 1; next } { print }' "$file" >"$tmp"; then
+    mv "$tmp" "$file"
+  else
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+process_revise_redo() { # $1=status:regenerate の提案ファイル (principle 付き)。台帳の失敗から案を作り直す
+  local file="$1" id principle note dir out saved
+  id=$(basename "$file" .md)
+  principle=$(frontmatter_value "$file" principle)
+  note=$(decode_note_value "$(frontmatter_value "$file" note)")
+  dir=$(mktemp -d "${TMPDIR:-/tmp/}reflect-redo-XXXXXX")
+  out=$(revise redo --principle "$principle" --note="$note" --out "$dir")
+  if saved=$(save_revised "$dir" "$id"); then
+    rm -rf "$dir"
+    archive_as_superseded "$file" "${REFLECT_PROPOSALS_DIR:-$HOME/dotfiles/.local/reflect-proposals}/archived" \
+      || { echo "再提案: $id の作り直しは保存済み。元提案の archive 移動に失敗"; return 1; }
+    echo "再提案: $id を作り直した。$saved"
+    return 0
+  fi
+  rm -rf "$dir"
+  # why held に移す: regenerate のまま残すと、失敗する作り直しを毎晩くり返す
+  set_status "$file" held || log "$id: status を held に戻せない"
+  echo "再提案失敗: $id は保留に移した。${out}${saved}"
+  return 1
+}
+
+project_segment_for_transcript() { # $1=transcript の絶対パス。その親ディレクトリ名 (= プロジェクトディレクトリ名) を stdout に出す (純粋関数)
+  # queue entry の cwd からは導かない。cwd はセッション終了時点の値なので、途中で cd した
+  # セッションでは親ディレクトリ名とずれ、正当な書き込みまで hold に落ちる
+  [ -n "$1" ] || return 0
+  local dir="${1%/*}"
+  printf '%s' "${dir##*/}"
 }
 
 memory_path_ok() { # $1=path $2=expected_seg(省略可)。許可条件をすべて満たすときだけ 0 (純粋関数)
   # why $2: file の 1 セグメント目 (プロジェクトディレクトリ名) が、この
-  # transcript 自身の cwd から導けるプロジェクト名と一致するかを見る。無いと
+  # transcript の親ディレクトリ名と一致するかを見る。無いと
   # transcript A の処理中に (ハルシネーションや prompt injection で) 別プロジェクト
   # B の MEMORY.md を書き換えられてしまう。空なら従来通りチェックしない
   local path="$1" expected_seg="${2:-}" root rest seg1 rest2 fname
@@ -239,7 +323,7 @@ memory_path_ok() { # $1=path $2=expected_seg(省略可)。許可条件をすべ�
   [ -n "$seg1" ] || return 1
   [ "$seg1" != "$rest" ] || return 1 # memory/ 以下が存在しない (1 セグメントで終わっている)
   if [ -n "$expected_seg" ] && [ "$seg1" != "$expected_seg" ]; then
-    return 1 # この transcript の cwd から導けるプロジェクトと不一致
+    return 1
   fi
 
   rest2="${rest#*/}"               # memory/<file>.md
@@ -256,11 +340,11 @@ memory_path_ok() { # $1=path $2=expected_seg(省略可)。許可条件をすべ�
   return 0
 }
 
-process_memory_block() { # $1=blockfile $2=sid $3=n $4=cwd(省略可)。結果行を stdout に 1 行 (成否は戻り値)
-  local blockfile="$1" sid="$2" n="$3" cwd="${4:-}"
+process_memory_block() { # $1=blockfile $2=sid $3=n $4=transcript(省略可)。結果行を stdout に 1 行 (成否は戻り値)
+  local blockfile="$1" sid="$2" n="$3" transcript="${4:-}"
   local mode="" file="" index="" fname="" header_done=0 line body_file fail=""
-  local expected_seg=""
-  [ -n "$cwd" ] && expected_seg="$(project_segment_for_cwd "$cwd")"
+  local expected_seg
+  expected_seg="$(project_segment_for_transcript "$transcript")"
   body_file=$(mktemp "${TMPDIR:-/tmp/}reflect-mem-body-XXXXXX")
 
   # why ヘッダ読取: mode/file/index は先頭の "---" 行までのメタデータ。
@@ -472,8 +556,16 @@ extract_change_content_section() { # $1=提案ファイル。stdout="## 変更�
   # (下記 build_sanitize_prompt の why 参照)。セクションが無い場合は空文字を返す
   local file="$1"
   awk '
-    /^## 変更内容/ { insec = 1 }
-    insec && /^## / && !/^## 変更内容/ { exit }
+    match($0, /^[ \t]*`+/) {
+      ticks = $0; sub(/^[ \t]*/, "", ticks); sub(/[^`].*$/, "", ticks)
+      rest = $0; sub(/^[ \t]*`+/, "", rest)
+      if (fence == 0 && length(ticks) >= 3) { fence = length(ticks) }
+      else if (fence > 0 && length(ticks) >= fence && rest ~ /^[ \t]*$/) { fence = 0 }
+      if (insec) print
+      next
+    }
+    fence == 0 && insec && /^## / { exit }
+    fence == 0 && /^## 変更内容[ \t]*$/ { insec = 1 }
     insec { print }
   ' "$file"
 }
@@ -493,12 +585,20 @@ replace_change_content_section() { # $1=提案ファイル $2=新しい "## 変�
   secfile=$(mktemp "$(dirname "$file")/.reflect-resani-sec-XXXXXX") || { rm -f "$tmp"; return 1; }
   printf '%s\n' "$newsec" >"$secfile"
   if ! awk -v secfile="$secfile" '
-    /^## 変更内容/ && !done {
+    match($0, /^[ \t]*`+/) {
+      ticks = $0; sub(/^[ \t]*/, "", ticks); sub(/[^`].*$/, "", ticks)
+      rest = $0; sub(/^[ \t]*`+/, "", rest)
+      if (fence == 0 && length(ticks) >= 3) { fence = length(ticks) }
+      else if (fence > 0 && length(ticks) >= fence && rest ~ /^[ \t]*$/) { fence = 0 }
+      if (!insec) print
+      next
+    }
+    fence == 0 && /^## 変更内容[ \t]*$/ && !done {
       while ((getline line < secfile) > 0) print line
       close(secfile)
       insec = 1; done = 1; next
     }
-    insec && /^## / && !/^## 変更内容/ { insec = 0 }
+    fence == 0 && insec && /^## / { insec = 0 }
     insec { next }
     { print }
   ' "$file" >"$tmp"; then
@@ -551,7 +651,8 @@ build_resanitize_prompt() { # $1=元提案ファイル全文(frontmatter込み) 
   cat <<'EOF'
 以下の提案は、サニタイズ監査 (~/dotfiles/.claude/rules/sanitize-criteria.md に
 書かれた判定基準) で flagged と判定されました。指摘された漏洩理由の要素だけを取り除いて
-"## 変更内容" を作り直してください。title / target / kind が表す意図 (何について・どの
+"## 変更内容" を作り直してください。「### 案 A: 題」の見出しで案が並んでいるときは、
+見出しの記号・案の数・説明の行を保ってください。title / target / kind が表す意図 (何について・どの
 ファイルに対する提案か) は変更しないこと。target の現在の内容も参考にして、適用結果が
 引き続き妥当であることを確認してください。REFLECT-PROPOSAL ブロックをちょうど1個だけ
 返してください。それ以外の文章・前置き・後書きは一切書かないこと。
@@ -625,7 +726,17 @@ resanitize_change_content() { # $1=提案ファイル $2=flagged判定の値("fl
     return 1
   fi
 
+  # why 案の並びを比べる: 見出しが落ちると、ビューアが別々の案の変更をまとめて適用しうる
+  if [ "$(option_keys <"$file")" != "$(printf '%s\n' "$newsec" | option_keys)" ]; then
+    log "$file: 練り直し結果の案の並びが元と違う"
+    return 1
+  fi
+
   replace_change_content_section "$file" "$newsec"
+}
+
+option_keys() { # stdin=提案の本文。「### 案 A: 題」の記号を順に並べる (純粋関数)
+  sed -n 's/^### 案 \([A-Z]\): .*/\1/p' | tr -d '\n'
 }
 
 stamp_sanitize_if_needed() { # $1=保存済み提案ファイルの絶対パス。
@@ -692,9 +803,10 @@ stamp_sanitize_if_needed() { # $1=保存済み提案ファイルの絶対パス�
   done
 }
 
-process_proposal_block() { # $1=blockfile $2=sid $3=n $4=cwd $5=supersedes(省略可)。結果行を stdout に1行 (成否は戻り値)
-  local blockfile="$1" sid="$2" n="$3" cwd="$4" supersedes="${5:-}"
-  local target="" kind="" title="" header_done=0 line body_file fail=""
+process_proposal_block() { # $1=blockfile $2=sid $3=n $4=cwd $5=supersedes(省略可) $6=principle(省略可。案を並べた提案の原則 id)。
+  # 結果行を stdout に1行 (成否は戻り値)
+  local blockfile="$1" sid="$2" n="$3" cwd="$4" supersedes="${5:-}" principle="${6:-}"
+  local target="" kind="" title="" basis="" header_done=0 line body_file fail=""
   body_file=$(mktemp "${TMPDIR:-/tmp/}reflect-prop-body-XXXXXX")
 
   # why ヘッダ読取: process_memory_block と同じ流儀。target/kind/title は
@@ -713,6 +825,7 @@ process_proposal_block() { # $1=blockfile $2=sid $3=n $4=cwd $5=supersedes(省�
       target:*) target=$(trim "${line#target:}") ;;
       kind:*) kind=$(trim "${line#kind:}") ;;
       title:*) title=$(trim "${line#title:}") ;;
+      basis:*) basis=$(trim "${line#basis:}") ;;
     esac
   done <"$blockfile"
 
@@ -734,6 +847,21 @@ process_proposal_block() { # $1=blockfile $2=sid $3=n $4=cwd $5=supersedes(省�
   # kind は分類・フィルタ用でビューアが動的生成するため enum 強制しない。
   # 空だけ "other" に落とす
   [ -n "$kind" ] || kind="other"
+
+  # why 規則を書くファイル宛は根拠を求める: 振る舞いを変える文面は、失敗をためてから
+  # 案を並べて届ける (revise.py)。ここを直接通してよいのは、事実の誤りと description の直しだけ
+  if [ -z "$fail" ] && [ -z "$principle" ] && [ -z "$supersedes" ] && is_rule_file "$target"; then
+    case "$basis" in
+      fact | trigger)
+        # why 節だけを見る: 理由に before を書き、変更内容は append という提案を通さない
+        if ! extract_change_content_section "$body_file" | grep -qE '^`{3,}before$' \
+          || extract_change_content_section "$body_file" | grep -qE '^`{3,}append$'; then
+          fail="規則を書くファイル宛なのに before/after でない"
+        fi
+        ;;
+      *) fail="規則を書くファイル宛なのに basis: fact か trigger が無い (振る舞いの失敗は REFLECT-FAILURE で返す)" ;;
+    esac
+  fi
 
   if [ -n "$fail" ]; then
     rm -f "$body_file"
@@ -784,7 +912,12 @@ process_proposal_block() { # $1=blockfile $2=sid $3=n $4=cwd $5=supersedes(省�
       echo "repo: $repo"
       echo "kind: $kind"
       echo "title: $title"
-      echo "source: reflect-auto"
+      if [ -n "$principle" ]; then
+        echo "source: reflect-revise"
+        echo "principle: $principle"
+      else
+        echo "source: reflect-auto"
+      fi
       echo "source_session: $sid"
       echo "source_cwd: $cwd"
       echo "created: $created"
@@ -810,6 +943,11 @@ process_proposal_block() { # $1=blockfile $2=sid $3=n $4=cwd $5=supersedes(省�
   sanitize_note=$(stamp_sanitize_if_needed "$pending_dir/$id.md")
   echo "提案: $id $title${sanitize_note}"
   return 0
+}
+
+is_rule_file() { # $1=絶対パス。Claude への規則を書くファイルなら 0
+  python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import core; sys.exit(0 if core.is_rule_file(sys.argv[2]) else 1)' \
+    "$(dirname "$REVISE")" "$1"
 }
 
 decode_note_value() { # $1=frontmatter の note 生値。デコード済み note を stdout に返す (純粋関数)
@@ -908,7 +1046,7 @@ find_regenerate_proposals() { # $1=pending_dir。status: regenerate のファイ
   done
 }
 
-finalize_regenerate_source() { # $1=元提案ファイル $2=archivedディレクトリ。
+archive_as_superseded() { # $1=元提案ファイル $2=archivedディレクトリ。
   # status: superseded に書き換えたうえで archived へ移動する (決定13。原子的操作の組み合わせ)
   local file="$1" archdir="$2" base tmp
   base=$(basename "$file")
@@ -951,6 +1089,11 @@ process_regenerate_item() { # $1=status:regenerateの提案ファイル。1件�
     return 0
   fi
 
+  if [ -n "$(frontmatter_value "$file" principle)" ]; then
+    process_revise_redo "$file"
+    return
+  fi
+
   prompt=$(build_regenerate_prompt "$orig_content" "$target_content" "$note" "$kind")
   raw=$(invoke_regenerate_claude "$prompt")
   block=$(printf '%s\n' "$raw" | extract_block PROPOSAL)
@@ -968,7 +1111,7 @@ process_regenerate_item() { # $1=status:regenerateの提案ファイル。1件�
   if save_out=$(process_proposal_block "$tmp_block" "$sid" 1 "$REFLECT_CWD" "$old_id"); then
     rm -f "$tmp_block"
     new_id=$(printf '%s' "$save_out" | sed -n 's/^提案: \([^ ]*\) .*/\1/p')
-    if [ -n "$new_id" ] && finalize_regenerate_source "$file" "$archdir"; then
+    if [ -n "$new_id" ] && archive_as_superseded "$file" "$archdir"; then
       log "$old_id: 再提案成功 -> $new_id"
       echo "再提案: $old_id -> $new_id"
       return 0
@@ -1245,15 +1388,15 @@ EOF
   # expected_seg 指定時: 自分のプロジェクトなら通り、他プロジェクトは弾く
   if memory_path_ok "$REFLECT_MEMORY_ROOT/proj/memory/foo.md" "proj"; then ok; else ng "memory_path_ok: expected_seg 一致が NG"; fi
   if ! memory_path_ok "$REFLECT_MEMORY_ROOT/other-proj/memory/foo.md" "proj"; then ok; else ng "memory_path_ok: expected_seg 不一致が通った (cross-project 書き込み)"; fi
-  if [ "$(project_segment_for_cwd "/Users/testuser/dotfiles")" = "-Users-testuser-dotfiles" ]; then
+  if [ "$(project_segment_for_transcript "/Users/testuser/.claude/projects/-Users-testuser-repo/abc.jsonl")" = "-Users-testuser-repo" ]; then
     ok
   else
-    ng "project_segment_for_cwd: / を - に置換していない"
+    ng "project_segment_for_transcript: transcript の親ディレクトリ名を返さない"
   fi
-  if [ "$(project_segment_for_cwd "/Users/testuser/.claude/projects/foo")" = "-Users-testuser--claude-projects-foo" ]; then
+  if [ -z "$(project_segment_for_transcript "")" ]; then
     ok
   else
-    ng "project_segment_for_cwd: . を - に置換していない (cwd に . を含む場合の実プロジェクト名と不一致)"
+    ng "project_segment_for_transcript: 空の transcript で空を返さない"
   fi
 
   # --- process_memory_block ---
@@ -1399,24 +1542,21 @@ EOF
     ng "process_memory_block: update + 空 index で MEMORY.md が変化した"
   fi
 
-  # cwd が別プロジェクトを指すと、file: が p1/memory/... でも hold に落ちる
-  # (finding #2: cross-project memory 汚染ガード)
   blk="$tmpdir/blk-cross-project.txt"
   make_block "$blk" update "$f1" "- [New1](new1.md) — hook" "from another project"
-  if ! process_memory_block "$blk" "$sid" 13 "/Users/other/otherproject" >/dev/null \
+  if ! process_memory_block "$blk" "$sid" 13 "$REFLECT_MEMORY_ROOT/other-proj/$sid.jsonl" >/dev/null \
     && [ -f "$HOLD/$sid-memory-13.txt" ] && ! grep -qF "from another project" "$f1"; then
     ok
   else
-    ng "process_memory_block: cwd 不一致の cross-project 書き込みが hold に落ちない"
+    ng "process_memory_block: 別プロジェクトの transcript からの cross-project 書き込みが hold に落ちない"
   fi
 
-  # cwd が同じプロジェクトを指す (project_segment_for_cwd("$cwd") = p1) なら通る
   blk="$tmpdir/blk-same-project.txt"
   make_block "$blk" update "$f1" "- [New1](new1.md) — hook" "from same project"
-  if process_memory_block "$blk" "$sid" 14 "p1" >/dev/null && grep -qF "from same project" "$f1"; then
+  if process_memory_block "$blk" "$sid" 14 "$REFLECT_MEMORY_ROOT/p1/$sid.jsonl" >/dev/null && grep -qF "from same project" "$f1"; then
     ok
   else
-    ng "process_memory_block: cwd 一致の同一プロジェクト書き込みが失敗した"
+    ng "process_memory_block: transcript と同じプロジェクトへの書き込みが失敗した"
   fi
 
   # --- split_proposal_blocks ---
@@ -1483,13 +1623,13 @@ EOF
   # --- process_proposal_block: 正常系 ---
   local blkp out2 id2
   blkp="$tmpdir/blkp-ok.txt"
-  make_prop_block "$blkp" "$REFLECT_HOME/dotfiles/CLAUDE.md" "claude-md" "テスト提案" \
+  make_prop_block "$blkp" "$REFLECT_HOME/dotfiles/README.md" "claude-md" "テスト提案" \
     $'## 理由\nテスト理由\n\n## 変更内容\n\n```append\nhello\n```'
   if out2=$(process_proposal_block "$blkp" "$sid" 1 "/cwd/ok") \
     && id2=$(printf '%s' "$out2" | sed -n 's/^提案: \([^ ]*\) .*/\1/p') \
     && [ -f "$REFLECT_PROPOSALS_DIR/pending/$id2.md" ] \
     && grep -q "^status: pending$" "$REFLECT_PROPOSALS_DIR/pending/$id2.md" \
-    && grep -q "^target: $REFLECT_HOME/dotfiles/CLAUDE.md$" "$REFLECT_PROPOSALS_DIR/pending/$id2.md" \
+    && grep -q "^target: $REFLECT_HOME/dotfiles/README.md$" "$REFLECT_PROPOSALS_DIR/pending/$id2.md" \
     && grep -q "^repo: dotfiles$" "$REFLECT_PROPOSALS_DIR/pending/$id2.md" \
     && grep -q "^kind: claude-md$" "$REFLECT_PROPOSALS_DIR/pending/$id2.md" \
     && grep -q "^source: reflect-auto$" "$REFLECT_PROPOSALS_DIR/pending/$id2.md" \
@@ -1522,7 +1662,7 @@ EOF
 
   # --- process_proposal_block: title 空 ---
   blkp="$tmpdir/blkp-notitle.txt"
-  make_prop_block "$blkp" "$REFLECT_HOME/dotfiles/CLAUDE.md" "claude-md" "" "body"
+  make_prop_block "$blkp" "$REFLECT_HOME/dotfiles/README.md" "claude-md" "" "body"
   if ! process_proposal_block "$blkp" "$sid" 22 "/cwd" >/dev/null && [ -f "$HOLD/$sid-proposal-22.txt" ]; then
     ok
   else
@@ -1531,7 +1671,7 @@ EOF
 
   # --- process_proposal_block: 本文空 (--- 欠落) ---
   blkp="$tmpdir/blkp-nobody.txt"
-  { echo "target: $REFLECT_HOME/dotfiles/CLAUDE.md"; echo "kind: claude-md"; echo "title: タイトル"; } >"$blkp"
+  { echo "target: $REFLECT_HOME/dotfiles/README.md"; echo "kind: claude-md"; echo "title: タイトル"; } >"$blkp"
   if ! process_proposal_block "$blkp" "$sid" 23 "/cwd" >/dev/null && [ -f "$HOLD/$sid-proposal-23.txt" ]; then
     ok
   else
@@ -1541,7 +1681,7 @@ EOF
   # --- process_proposal_block: kind 空 -> other ---
   local out6 id6
   blkp="$tmpdir/blkp-nokind.txt"
-  make_prop_block "$blkp" "$REFLECT_HOME/dotfiles/CLAUDE.md" "" "kind空テスト" "body"
+  make_prop_block "$blkp" "$REFLECT_HOME/dotfiles/README.md" "" "kind空テスト" "body"
   if out6=$(process_proposal_block "$blkp" "$sid" 24 "/cwd") \
     && id6=$(printf '%s' "$out6" | sed -n 's/^提案: \([^ ]*\) .*/\1/p') \
     && grep -q "^kind: other$" "$REFLECT_PROPOSALS_DIR/pending/$id6.md"; then
@@ -1553,7 +1693,7 @@ EOF
   # --- process_proposal_block: id 衝突時のインクリメント ---
   local sidp="propidtest" blkp2 out3 out4 id3 id4
   blkp2="$tmpdir/blkp-collide.txt"
-  make_prop_block "$blkp2" "$REFLECT_HOME/dotfiles/CLAUDE.md" "claude-md" "衝突テスト" "body"
+  make_prop_block "$blkp2" "$REFLECT_HOME/dotfiles/README.md" "claude-md" "衝突テスト" "body"
   out3=$(process_proposal_block "$blkp2" "$sidp" 1 "/cwd")
   id3=$(printf '%s' "$out3" | sed -n 's/^提案: \([^ ]*\) .*/\1/p')
   out4=$(process_proposal_block "$blkp2" "$sidp" 2 "/cwd")
@@ -1567,7 +1707,7 @@ EOF
 
   # --- process_proposal_block: DRY_RUN で書き込みなし ---
   local blkp3="$tmpdir/blkp-dryrun.txt" out5 before_count after_count
-  make_prop_block "$blkp3" "$REFLECT_HOME/dotfiles/CLAUDE.md" "claude-md" "dryrun提案" "body"
+  make_prop_block "$blkp3" "$REFLECT_HOME/dotfiles/README.md" "claude-md" "dryrun提案" "body"
   before_count=$(find "$REFLECT_PROPOSALS_DIR/pending" -maxdepth 1 -type f -name '*.md' | wc -l | tr -d ' ')
   if out5=$(REFLECT_DRY_RUN=1 process_proposal_block "$blkp3" "dryrunsid" 1 "/cwd") \
     && printf '%s' "$out5" | grep -q '(dry-run)$'; then
@@ -1583,7 +1723,7 @@ EOF
 
   # --- process_proposal_block: 空白のみ title が hold に落ちる (trim) ---
   blkp="$tmpdir/blkp-wstitle.txt"
-  make_prop_block "$blkp" "$REFLECT_HOME/dotfiles/CLAUDE.md" "claude-md" "   " "body"
+  make_prop_block "$blkp" "$REFLECT_HOME/dotfiles/README.md" "claude-md" "   " "body"
   if ! process_proposal_block "$blkp" "$sid" 25 "/cwd" >/dev/null && [ -f "$HOLD/$sid-proposal-25.txt" ]; then
     ok
   else
@@ -1593,10 +1733,10 @@ EOF
   # --- process_proposal_block: target 末尾空白が frontmatter で除去される (trim) ---
   local out7 id7
   blkp="$tmpdir/blkp-wstarget.txt"
-  make_prop_block "$blkp" "$REFLECT_HOME/dotfiles/CLAUDE.md   " "claude-md" "末尾空白target" "body"
+  make_prop_block "$blkp" "$REFLECT_HOME/dotfiles/README.md   " "claude-md" "末尾空白target" "body"
   if out7=$(process_proposal_block "$blkp" "$sid" 26 "/cwd") \
     && id7=$(printf '%s' "$out7" | sed -n 's/^提案: \([^ ]*\) .*/\1/p') \
-    && grep -q "^target: $REFLECT_HOME/dotfiles/CLAUDE.md$" "$REFLECT_PROPOSALS_DIR/pending/$id7.md"; then
+    && grep -q "^target: $REFLECT_HOME/dotfiles/README.md$" "$REFLECT_PROPOSALS_DIR/pending/$id7.md"; then
     ok
   else
     ng "process_proposal_block: target 末尾空白が除去されない ($out7)"
@@ -1605,7 +1745,7 @@ EOF
   # --- process_proposal_block: archived の id を再利用しない (アーカイブ後の衝突) ---
   local sidp2="arcidtest" blkpa outa ida outa2 ida2 arcdir
   blkpa="$tmpdir/blkp-arc.txt"
-  make_prop_block "$blkpa" "$REFLECT_HOME/dotfiles/CLAUDE.md" "claude-md" "アーカイブ衝突" "body"
+  make_prop_block "$blkpa" "$REFLECT_HOME/dotfiles/README.md" "claude-md" "アーカイブ衝突" "body"
   outa=$(process_proposal_block "$blkpa" "$sidp2" 1 "/cwd")
   ida=$(printf '%s' "$outa" | sed -n 's/^提案: \([^ ]*\) .*/\1/p')
   arcdir="$REFLECT_PROPOSALS_DIR/archived"
@@ -1663,7 +1803,8 @@ EOF
   # --- process_proposal_block: target 正規化が新規生成 (regenerate も同じ関数を通る) に効く ---
   local blkpcanon out9 id9
   blkpcanon="$tmpdir/blkp-canon.txt"
-  make_prop_block "$blkpcanon" "$REFLECT_HOME/.claude/CLAUDE.md" "claude-md" "target正規化テスト" "body"
+  { echo "target: $REFLECT_HOME/.claude/CLAUDE.md"; echo "kind: claude-md"; echo "title: target正規化テスト"
+    echo "basis: fact"; echo "---"; printf '%s\n' '## 変更内容' '```before' a '```' '```after' b '```'; } >"$blkpcanon"
   if out9=$(process_proposal_block "$blkpcanon" "$sid" 28 "/cwd") \
     && id9=$(printf '%s' "$out9" | sed -n 's/^提案: \([^ ]*\) .*/\1/p') \
     && grep -q "^target: $REFLECT_HOME/dotfiles/.claude/CLAUDE.md$" "$REFLECT_PROPOSALS_DIR/pending/$id9.md"; then
@@ -1977,15 +2118,15 @@ trailing' ]; then ok
     ng "find_regenerate_proposals: status: regenerate のみ抽出 (実際 ${found_n:-0} 件)"
   fi
 
-  # --- finalize_regenerate_source ---
+  # --- archive_as_superseded ---
   local finf="$tmpdir/finalize-src.md" finarch="$tmpdir/finalize-arch"
   { echo "---"; echo "id: fin1"; echo "status: regenerate"; echo "target: /tmp/x.md"; echo "---"; } >"$finf"
-  if finalize_regenerate_source "$finf" "$finarch" \
+  if archive_as_superseded "$finf" "$finarch" \
     && [ ! -e "$finf" ] \
     && grep -q "^status: superseded$" "$finarch/finalize-src.md"; then
     ok
   else
-    ng "finalize_regenerate_source: superseded 化 + archive 移動"
+    ng "archive_as_superseded: superseded 化 + archive 移動"
   fi
 
   # --- process_regenerate_item: 正常系 (新提案の保存 + supersedes/sanitize伝播 + 元提案のarchive) ---
@@ -2093,6 +2234,78 @@ trailing' ]; then ok
     ng "run_regenerate_cycle: regenerate 対象のみ処理して inbox に記録する"
   fi
 
+  local gate="$tmpdir/blk-gate.txt" gout gid gn=60 gb gbody
+  local pairbody; pairbody=$(printf '%s\n' '## 変更内容' '```before' a '```' '```after' b '```')
+  for gb in "|$pairbody|1" "basis: fact|$pairbody|0" "basis: trigger|$pairbody|0" "basis: fact|body|1" "basis: other|$pairbody|1"; do
+    gbody="${gb#*|}"
+    { echo "target: $REFLECT_HOME/dotfiles/.claude/skills/x/SKILL.md"; echo "title: t"; echo "${gb%%|*}"; echo "---"
+      echo "${gbody%|*}"; } >"$gate"
+    process_proposal_block "$gate" gatetest "$gn" /cwd >/dev/null
+    if [ $? -eq "${gb##*|}" ]; then ok; else ng "process_proposal_block: 規則宛の根拠の判定 (${gb%%|*} / ${gb##*|})"; fi
+    gn=$((gn + 1))
+  done
+
+  local fsec="$tmpdir/fence-sec.md"
+  { echo "## 変更内容"; printf '%s\n' '```before' '## 見出し' x '```' '```after' '## 見出し' y '```'; echo "## 次"; echo z; } >"$fsec"
+  if [ "$(extract_change_content_section "$fsec" | wc -l | tr -d ' ')" = 9 ]; then ok; else ng "extract_change_content_section: フェンス内の見出しで切れた"; fi
+  replace_change_content_section "$fsec" "## 変更内容
+新"
+  if [ "$(cat "$fsec")" = "## 変更内容
+新
+## 次
+z" ]; then ok; else ng "replace_change_content_section: フェンス内の見出しで切れた"; fi
+
+  { echo "## 変更内容の補足"; echo a; echo "## 変更内容"; echo b; echo "## 変更内容"; echo c; } >"$fsec"
+  if [ "$(extract_change_content_section "$fsec")" = "## 変更内容
+b" ]; then ok; else ng "extract_change_content_section: ビューアが適用する節と違う節を取った"; fi
+
+  local optbody; optbody=$(printf '%s\n' '## 変更内容' '### 案 A: 一' "${pairbody#*$'\n'}" '### 案 B: 二' "${pairbody#*$'\n'}")
+  if [ "$(printf '%s\n' "$optbody" | option_keys)" = AB ]; then ok; else ng "option_keys: 案の記号"; fi
+  local INBOX="$tmpdir/inbox.md" REVISE_STUB=prop REVISE_ARGS="$tmpdir/revise-args"
+  revise() {
+    printf '%s\n' "$*" >>"$REVISE_ARGS"
+    case "$1" in
+      record) cat >/dev/null; if [ "$REVISE_STUB" = ng ]; then echo "台帳 失敗: x"; return 1; fi; echo "台帳: P0000001 に記録" ;;
+      *)
+        [ "$REVISE_STUB" = prop ] || { echo "案を作れなかった: x"; return 1; }
+        local d="${!#}"
+        { echo "target: $REFLECT_HOME/dotfiles/CLAUDE.md"; echo "kind: claude-md"; echo "title: 並べた案"; echo "---"
+          echo "$optbody"; } >"$d/prop-1"
+        echo "P0000001" >"$d/prop-1.principle"
+        ;;
+    esac
+  }
+  if [ "$(process_failure_block "$gate" sidf 1 /t.jsonl)" = "台帳: P0000001 に記録" ]; then ok; else ng "process_failure_block: 正常系"; fi
+  REVISE_STUB=ng
+  if ! process_failure_block "$gate" sidf 2 /t.jsonl >/dev/null && [ -f "$HOLD/sidf-failure-2.txt" ]; then ok; else ng "process_failure_block: 失敗が hold に落ちない"; fi
+
+  REVISE_STUB=prop SANITIZE_STUB_MODE="flagged"
+  reset_stub_call_counts
+  local revp
+  if run_revise_cycle && revp=$(grep -l '^title: 並べた案$' "$REFLECT_PROPOSALS_DIR"/pending/*.md) \
+    && grep -q '^source: reflect-revise$' "$revp" && grep -q '^principle: P0000001$' "$revp" \
+    && grep -q '^sanitized: flagged' "$revp" && [ "$(cat "$RESANITIZE_CALL_FILE")" = 1 ] \
+    && [ "$(option_keys <"$revp")" = AB ] \
+    && grep -q '並べた案' "$INBOX"; then
+    ok
+  else
+    ng "run_revise_cycle: 案を並べた提案の保存"
+  fi
+
+  set_status "${revp:=$tmpdir/none.md}" regenerate
+  REVISE_STUB=ng
+  if ! process_regenerate_item "$revp" >/dev/null && [ "$(frontmatter_value "$revp" status)" = held ]; then ok; else ng "process_revise_redo: 失敗したら held に移す"; fi
+  set_status "$revp" regenerate
+  REVISE_STUB=prop
+  if process_regenerate_item "$revp" >/dev/null && [ ! -e "$revp" ] \
+    && grep -q '^status: superseded$' "$REFLECT_PROPOSALS_DIR/archived/$(basename "$revp")" \
+    && grep -q "^supersedes: $(basename "$revp" .md)$" "$REFLECT_PROPOSALS_DIR"/pending/*.md \
+    && grep -q 'redo --principle P0000001' "$REVISE_ARGS"; then
+    ok
+  else
+    ng "process_revise_redo: 作り直しで置き換える"
+  fi
+
   echo "self-test: pass=$pass fail=$fail"
   [ "$fail" -eq 0 ]
 }
@@ -2104,6 +2317,8 @@ fi
 
 REGEN_ONLY=0
 [ "${1:-}" = "--regenerate-only" ] && REGEN_ONLY=1
+REVISE_ONLY=0
+[ "${1:-}" = "--revise-only" ] && REVISE_ONLY=1
 
 exec >>"$LOG" 2>&1
 
@@ -2155,6 +2370,12 @@ trap 'rm -rf "$LOCK" 2>/dev/null' EXIT
 
 log "=== run 開始 (model=$MODEL dry_run=${REFLECT_DRY_RUN:-0} regen_only=$REGEN_ONLY) ==="
 
+if [ "$REVISE_ONLY" -eq 1 ]; then
+  run_revise_cycle || true
+  log "=== --revise-only run 終了 ==="
+  exit 0
+fi
+
 # 再提案サイクル (決定13/13a): 通常runはqueue処理の前に、--regenerate-onlyはこれだけ
 # 実行して終了する
 run_regenerate_cycle
@@ -2197,11 +2418,6 @@ else
     fi
     path=$(jq -r '.path // empty' <<<"$entry")
     cwd=$(jq -r '.cwd // empty' <<<"$entry")
-    # why 可視化: cwd が空だと memory_path_ok の cross-project チェック
-    # (expected_seg) が無条件で skip される。無効化されていること自体は
-    # 従来の(cwd無し)動作への fallback で意図通りだが、気づけないと
-    # 「有効なつもりで実は無効」という状態が運用上見えなくなる
-    [ -n "$cwd" ] || log "$sid: queue entry に cwd が無く、memory の cross-project チェックを無効化"
 
     if [ ! -f "$path" ]; then
       log "$sid: transcript 消失 ($path)。done 扱い"
@@ -2275,11 +2491,22 @@ else
     for mf in "$mem_dir"/mem-*; do
       [ -f "$mf" ] || continue
       n="${mf##*/mem-}"
-      mem_line=$(process_memory_block "$mf" "$sid" "$n" "$cwd")
+      mem_line=$(process_memory_block "$mf" "$sid" "$n" "$path")
       mem_result="${mem_result}${mem_line}
 "
     done
     rm -rf "$mem_dir"
+
+    fail_result=""
+    fail_dir=$(mktemp -d "${TMPDIR:-/tmp/}reflect-fail-XXXXXX")
+    split_failure_blocks "$fail_dir" <<<"$out"
+    for ff in "$fail_dir"/fail-*; do
+      [ -f "$ff" ] || continue
+      fail_line=$(process_failure_block "$ff" "$sid" "${ff##*/fail-}" "$path")
+      fail_result="${fail_result}${fail_line}
+"
+    done
+    rm -rf "$fail_dir"
 
     prop_result=""
     prop_dir=$(mktemp -d "${TMPDIR:-/tmp/}reflect-prop-XXXXXX")
@@ -2306,6 +2533,7 @@ else
     {
       printf '%s\n' "$summary"
       [ -n "$mem_result" ] && printf '\n%s' "$mem_result"
+      [ -n "$fail_result" ] && printf '\n%s' "$fail_result"
       [ -n "$prop_result" ] && printf '\n%s' "$prop_result"
     } | inbox_append "$(date '+%Y-%m-%d') $sid ($cwd)"
     mark_done "$sid" "$cur_lines"
@@ -2313,6 +2541,10 @@ else
   done 3<"$PROCESSING"
 
   rm -f "$PROCESSING"
+fi
+
+if run_revise_cycle; then
+  new_proposal_count=$((new_proposal_count + 1))
 fi
 
 # (低優先・設計書 §3.5) 新規提案があれば 1 回だけ通知。DRY_RUN 中は書き込みも
